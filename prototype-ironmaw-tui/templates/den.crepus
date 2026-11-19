@@ -1,0 +1,446 @@
+--- README
+div
+  "PROTOTYPE. Three IRONMAW Oxide variants of den's main screen on vendored raudbjorn-tui."
+  "Sentinels: aa0000 bg, aa0001..3 surfaces, aa0004 border, aa0005 text, aa0006 strong, aa0007 muted, aa0008 faint"
+  "aa0009 teal = actionable, aa000a structure-text, aa000b rust = current or the one action, aa000d success, aa000f amber, aa0016 slate = structure"
+  "bb0001 selected, bb0002 mark-bg, bb0003 border-strong, bb0004 action-hover (den-only, resolved by a second pass)"
+  "Engine rules learned: title= is literal (no interpolation); unsized spans share leftover space equally, so size every span except one flex-1."
+
+--- A_Header
+div w-full h-full flex-row bg-[#aa0000] border-b border-plain border-[#aa0004]
+  div w-[12]
+  div flex-1 flex-col
+    div h-[1] flex-row
+      span w-[5] font-bold text-[#aa0006] "{brand}"
+      span w-[7] text-[#aa0016] "   ┊   "
+      span w-[30] text-[#aa000a] "{summary}"
+      span flex-1
+      span w-[26] text-[#aa0008] "{freshness}"
+    div h-[1]
+    div h-[1] flex-row
+      for item in scopes
+        if {active}
+          span w-[1] text-[#aa000b] "▌"
+          span w-[15] font-bold text-[#aa0006] "{tab}"
+        else
+          span w-[16] text-[#aa0007] " {tab}"
+      span flex-1
+
+--- A_Sidebar
+div w-full h-full flex-col border border-plain border-[#aa0004] title=" R E P O S " bg-[#aa0000] text-[#aa0005]
+  for item in repos
+    if {is_owner}
+      div h-[1] text-[#aa000a] font-bold px-1 "{name}"
+    else if {selected}
+      div h-[1] flex-row bg-[#bb0001]
+        span w-[1] text-[#aa000b] "▌"
+        span w-[2] text-[#aa0016] "{icon}"
+        span flex-1 text-[#aa0006] "{name}"
+        span w-[3] text-[#aa000b] "{count}"
+    else if {dim}
+      div h-[1] flex-row text-[#aa0008]
+        span w-[1] " "
+        span w-[2] "{icon}"
+        span flex-1 italic "{name} · m2"
+        span w-[3] "{count}"
+    else
+      div h-[1] flex-row
+        span w-[1] " "
+        span w-[2] text-[#aa0016] "{icon}"
+        span flex-1 text-[#aa0005] "{name}"
+        span w-[3] text-[#aa0007] "{count}"
+
+--- A_List
+div w-full h-full flex-col border border-plain border-[#aa0004] title=" N E X T   S T E P S " bg-[#aa0000]
+  for item in steps
+    if {selected}
+      div h-[1] flex-row bg-[#bb0001]
+        span w-[1] text-[#aa000b] "▌"
+        span w-[2] text-[#aa000b] "{glyph}"
+        span w-[18] font-bold text-[#aa0009] "{kind}"
+        span w-[2] text-[#aa0016] "{flag}"
+        span w-[20] text-[#aa000a] "{repo}"
+        span w-[1] " "
+        span flex-1 text-[#aa0006] "{title}"
+        span w-[1] " "
+        span w-[4] text-[#aa0008] "{age}"
+    else if {dim}
+      div h-[1] flex-row text-[#aa0008]
+        span w-[1] " "
+        span w-[2] "{glyph}"
+        span w-[18] "{kind}"
+        span w-[2] "{flag}"
+        span w-[20] "{repo}"
+        span w-[1] " "
+        span flex-1 "{title}"
+        span w-[1] " "
+        span w-[4] "{age}"
+    else if {you}
+      div h-[1] flex-row
+        span w-[1] " "
+        span w-[2] text-[#aa0009] "{glyph}"
+        span w-[18] text-[#aa0009] "{kind}"
+        span w-[2] text-[#aa0016] "{flag}"
+        span w-[20] text-[#aa000a] "{repo}"
+        span w-[1] " "
+        span flex-1 text-[#aa0005] "{title}"
+        span w-[1] " "
+        span w-[4] text-[#aa0008] "{age}"
+    else
+      div h-[1] flex-row
+        span w-[1] " "
+        span w-[2] text-[#aa0007] "{glyph}"
+        span w-[18] text-[#aa0005] "{kind}"
+        span w-[2] text-[#aa0016] "{flag}"
+        span w-[20] text-[#aa000a] "{repo}"
+        span w-[1] " "
+        span flex-1 text-[#aa0005] "{title}"
+        span w-[1] " "
+        span w-[4] text-[#aa0008] "{age}"
+
+--- A_Detail
+div w-full h-full flex-col border border-plain border-[#aa0004] title=" D E T A I L " bg-[#aa0001] px-1
+  div h-[1] text-[#aa0016] "{d_ref}"
+  div h-[2] font-bold text-[#aa0006] "{d_title}"
+  div h-[1] flex-row
+    span w-[12] text-[#aa000a] "NEXT STEP"
+    span flex-1 font-bold text-[#aa0009] "{d_kind}"
+  div h-[1] flex-row
+    span w-[12] text-[#aa000a] "WAITING ON"
+    span flex-1 text-[#aa0005] "{d_waiting}"
+  div h-[2] flex-row
+    span w-[12] text-[#aa000a] "CHECKS"
+    span flex-1 text-[#aa0005] "{d_checks}"
+  div h-[1] flex-row
+    span w-[12] text-[#aa000a] "JOB"
+    span flex-1 text-[#aa0007] "{d_job}"
+  div h-[1]
+  div h-[1] text-[#aa000a] "{label_review}"
+  div flex-1 text-[#aa0007] "{d_comment}"
+  div h-[1] flex-row
+    if {d_launchable}
+      span flex-1 text-[#aa000b] font-bold "▌c  LAUNCH JOB"
+    else
+      span flex-1 text-[#aa0008] "{d_blocked}"
+
+--- B_Header
+div w-full h-full flex-row bg-[#bb0002]
+  div w-[14]
+  div flex-1 flex-col
+    div h-[1]
+    div h-[1] flex-row
+      span w-[5] font-bold text-[#aa0006] "{brand}"
+      span flex-1
+      for item in scopes
+        if {active}
+          span w-[16] bg-[#aa0009] text-[#aa0000] font-bold "{seg}"
+        else
+          span w-[16] bg-[#aa0001] text-[#aa0007] "{seg}"
+        span w-[1] " "
+    div h-[1] flex-row
+      span w-[30] text-[#aa000a] "{summary}"
+      span flex-1
+      span w-[27] text-[#aa0008] "{freshness}"
+
+--- B_Sidebar
+div w-full h-full flex-col bg-[#aa0001] text-[#aa0005] pt-1
+  for item in repos
+    if {is_owner}
+      div h-[1] text-[#aa000a] px-1 "{name}"
+    else if {selected}
+      div h-[1] flex-row bg-[#bb0001]
+        span w-[2] text-[#aa000b] "▌ "
+        span flex-1 text-[#aa0006] "{name}"
+        span w-[2] text-[#aa0016] "{icon}"
+        span w-[3] text-[#aa000b] "{count}"
+    else if {dim}
+      div h-[1] flex-row text-[#aa0008]
+        span w-[2] "  "
+        span flex-1 italic "{name}"
+        span w-[2] "{icon}"
+        span w-[3] "{count}"
+    else
+      div h-[1] flex-row
+        span w-[2] "  "
+        span flex-1 text-[#aa0005] "{name}"
+        span w-[2] text-[#aa0016] "{icon}"
+        span w-[3] text-[#aa0007] "{count}"
+
+--- B_List
+div w-full h-full flex-col bg-[#aa0000] pt-1
+  div h-[2] px-1 text-[#aa000a] "{label_steps}"
+  for item in steps
+    if {selected}
+      div h-[2] flex-col bg-[#bb0001]
+        div h-[1] flex-row
+          span w-[2] text-[#aa000b] "▌ "
+          span w-[22] font-bold text-[#aa0009] "{glyph} {kind}"
+          span w-[2] text-[#aa0016] "{flag}"
+          span flex-1 text-[#aa000a] "{repo} · {ref}"
+          span w-[1] " "
+          span w-[5] text-[#aa0008] "{age}"
+        div h-[1] flex-row
+          span w-[2] text-[#aa000b] "▌ "
+          span w-[2] " "
+          span flex-1 text-[#aa0006] "{title}"
+          span w-[1] " "
+          span w-[12] text-[#aa0007] "{waiting}"
+    else if {dim}
+      div h-[2] flex-col text-[#aa0008]
+        div h-[1] flex-row
+          span w-[2] " "
+          span w-[22] "{glyph} {kind}"
+          span w-[2] "{flag}"
+          span flex-1 "{repo} · {ref}"
+          span w-[1] " "
+          span w-[5] "{age}"
+        div h-[1] flex-row
+          span w-[4] " "
+          span flex-1 "{title}"
+          span w-[1] " "
+          span w-[12] "{waiting}"
+    else
+      div h-[2] flex-col
+        div h-[1] flex-row
+          span w-[2] " "
+          if {you}
+            span w-[22] text-[#aa0009] "{glyph} {kind}"
+          else
+            span w-[22] text-[#aa0005] "{glyph} {kind}"
+          span w-[2] text-[#aa0016] "{flag}"
+          span flex-1 text-[#aa000a] "{repo} · {ref}"
+          span w-[1] " "
+          span w-[5] text-[#aa0008] "{age}"
+        div h-[1] flex-row
+          span w-[4] " "
+          span flex-1 text-[#aa0007] "{title}"
+          span w-[1] " "
+          span w-[12] text-[#aa0008] "{waiting}"
+
+--- B_Detail
+div w-full h-full flex-col bg-[#aa0002] px-2 pt-1
+  div h-[1] text-[#aa000a] "{label_detail}"
+  div h-[1]
+  div h-[1] text-[#aa0016] "{d_ref}"
+  div h-[2] font-bold text-[#aa0006] "{d_title}"
+  div h-[1]
+  div h-[1] text-[#aa000a] "NEXT STEP"
+  div h-[1] font-bold text-[#aa0009] "{d_kind}"
+  div h-[1] text-[#aa000a] "WAITING ON"
+  div h-[1] text-[#aa0005] "{d_waiting}"
+  div h-[1] text-[#aa000a] "CHECKS"
+  div h-[2] text-[#aa0005] "{d_checks}"
+  div h-[1] text-[#aa000a] "{label_review}"
+  div flex-1 text-[#aa0007] "{d_comment}"
+  div h-[1] text-[#aa0007] "{d_job}"
+  div h-[1]
+  div h-[1] flex-row
+    if {d_launchable}
+      span w-[16] bg-[#aa000b] text-[#aa0000] font-bold " c  LAUNCH JOB "
+      span flex-1
+    else
+      span flex-1 text-[#aa0008] "{d_blocked}"
+
+--- C_Header
+div w-full h-full flex-row bg-[#bb0002]
+  div w-[15]
+  div flex-1 flex-col
+    div h-[1]
+    div h-[1] flex-row
+      span w-[5] font-bold text-[#aa0006] "{brand}"
+      span w-[5] text-[#aa0016] "  ┊  "
+      for item in scopes
+        if {active}
+          span w-[1] text-[#aa000b] "▌"
+          span w-[15] font-bold text-[#aa0006] "{tab}"
+        else
+          span w-[16] text-[#aa0007] " {tab}"
+      span flex-1
+      span w-[27] text-[#aa0008] "{freshness}"
+    div h-[1] flex-row
+      span w-[10]
+      span flex-1 text-[#aa000a] "{summary}"
+    div h-[1]
+
+--- C_Rail
+div w-full h-full flex-col bg-[#aa0001] text-[#aa0005]
+  for item in repos
+    if {is_owner}
+      div h-[1] text-[#aa000a] "{name}"
+    else if {selected}
+      div h-[1] flex-row bg-[#bb0001]
+        span w-[1] text-[#aa000b] "▌"
+        span w-[2] text-[#aa0016] "{icon}"
+        span flex-1 text-[#aa0006] "{name}"
+        span w-[3] text-[#aa000b] "{count}"
+    else if {dim}
+      div h-[1] flex-row text-[#aa0008]
+        span w-[1] " "
+        span w-[2] "{icon}"
+        span flex-1 italic "{name}"
+        span w-[3] "{count}"
+    else
+      div h-[1] flex-row
+        span w-[1] " "
+        span w-[2] text-[#aa0016] "{icon}"
+        span flex-1 "{name}"
+        span w-[3] text-[#aa0007] "{count}"
+
+--- C_Table
+div w-full h-full flex-col bg-[#aa0000]
+  div h-[1] flex-row text-[#aa000a] border-b border-plain border-[#aa0004]
+    span w-[3] " "
+    span w-[18] "KIND"
+    span w-[2] " "
+    span w-[32] "REPO"
+    span w-[16] "REF"
+    span flex-1 "TITLE"
+    span w-[5] "AGE"
+  for item in grouped
+    if {is_group}
+      if {group_you}
+        div h-[1] flex-row text-[#aa0009] font-bold
+          span flex-1 " ▾ {label}"
+      else if {group_dim}
+        div h-[1] flex-row text-[#aa0008]
+          span flex-1 " ▾ {label}"
+      else
+        div h-[1] flex-row text-[#aa000a]
+          span flex-1 " ▾ {label}"
+    else if {selected}
+      div h-[1] flex-row bg-[#bb0001]
+        span w-[1] text-[#aa000b] "▌"
+        span w-[2] text-[#aa000b] "{glyph}"
+        span w-[18] font-bold text-[#aa0009] "{kind}"
+        span w-[2] text-[#aa0016] "{flag}"
+        span w-[32] text-[#aa000a] "{repo}"
+        span w-[1] " "
+        span w-[16] text-[#aa0016] "{ref}"
+        span w-[1] " "
+        span flex-1 text-[#aa0006] "{title}"
+        span w-[1] " "
+        span w-[5] text-[#aa0008] "{age}"
+    else if {dim}
+      div h-[1] flex-row text-[#aa0008]
+        span w-[1] " "
+        span w-[2] "{glyph}"
+        span w-[18] "{kind}"
+        span w-[2] "{flag}"
+        span w-[32] "{repo}"
+        span w-[1] " "
+        span w-[16] "{ref}"
+        span w-[1] " "
+        span flex-1 "{title} · {waiting}"
+        span w-[1] " "
+        span w-[5] "{age}"
+    else
+      div h-[1] flex-row
+        span w-[1] " "
+        if {you}
+          span w-[2] text-[#aa0009] "{glyph}"
+          span w-[18] text-[#aa0009] "{kind}"
+        else
+          span w-[2] text-[#aa0007] "{glyph}"
+          span w-[18] text-[#aa0005] "{kind}"
+        span w-[2] text-[#aa0016] "{flag}"
+        span w-[32] text-[#aa000a] "{repo}"
+        span w-[1] " "
+        span w-[16] text-[#aa0016] "{ref}"
+        span w-[1] " "
+        span flex-1 text-[#aa0005] "{title}"
+        span w-[1] " "
+        span w-[5] text-[#aa0008] "{age}"
+
+--- C_Drawer
+div w-full h-full flex-row bg-[#aa0002] pt-1
+  div w-1/2 flex-col px-2
+    div h-[1] text-[#aa0016] "{d_ref}"
+    div h-[1] font-bold text-[#aa0006] "{d_title}"
+    div h-[1] flex-row
+      span w-[12] text-[#aa000a] "NEXT STEP"
+      span w-[20] font-bold text-[#aa0009] "{d_kind}"
+      span flex-1 text-[#aa0008] "{d_waiting}"
+    div h-[1] flex-row
+      span w-[12] text-[#aa000a] "CHECKS"
+      span flex-1 text-[#aa0005] "{d_checks}"
+    div h-[1] flex-row
+      span w-[12] text-[#aa000a] "JOB"
+      span flex-1 text-[#aa0007] "{d_job}"
+  div w-1/2 flex-col px-2
+    div h-[1] text-[#aa000a] "{label_review}"
+    div flex-1 text-[#aa0007] "{d_comment}"
+    div h-[1] flex-row
+      span flex-1
+      if {d_launchable}
+        span w-[15] text-[#aa000b] font-bold "▌c  LAUNCH JOB"
+      else
+        span w-[36] text-[#aa0008] "{d_blocked}"
+
+--- Footer
+div w-full h-full flex-row bg-[#aa0000] text-[#aa0007] px-1
+  span w-[3] text-[#aa0006] "↑↓"
+  span w-[7] "move"
+  span w-[2] text-[#aa000b] font-bold "c"
+  span w-[9] "launch"
+  span w-[2] text-[#aa0006] "r"
+  span w-[10] "refresh"
+  span w-[2] text-[#aa0006] "u"
+  span w-[9] "target"
+  span w-[2] text-[#aa0006] "q"
+  span w-[5] "quit"
+  span flex-1 text-[#aa000d] text-right "{status}"
+
+--- LaunchSheet
+div w-full h-full flex-col border border-plain border-[#bb0003] title=" L A U N C H   J O B " bg-[#aa0002] px-2 pt-1
+  div h-[1] flex-row
+    span w-[12] text-[#aa000a] "WORK ITEM"
+    span flex-1 font-bold text-[#aa0006] "{d_ref}"
+  div h-[1] flex-row
+    span w-[12] " "
+    span flex-1 text-[#aa0005] "{d_title}"
+  div h-[1] flex-row
+    span w-[12] text-[#aa000a] "NEXT STEP"
+    span flex-1 font-bold text-[#aa0009] "{d_kind}"
+  div h-[1] flex-row
+    span w-[12] text-[#aa000a] "BRANCH"
+    span flex-1 text-[#aa0005] "{s_branch}"
+  div h-[1] flex-row
+    span w-[12] text-[#aa000a] "TARGET"
+    if {s_upstream}
+      span w-[40] font-bold text-[#aa000b] "upstream → {s_upstream_repo}"
+      span flex-1 text-[#aa0008] "u: back to fork"
+    else if {s_is_fork}
+      span w-[40] text-[#aa0005] "fork · {s_fork_repo}"
+      span flex-1 text-[#aa0008] "u: target upstream"
+    else
+      span flex-1 text-[#aa0005] "{s_fork_repo}"
+  div h-[1] flex-row
+    span w-[12] text-[#aa000a] "WORKTREE"
+    span flex-1 text-[#aa0005] "{s_path}"
+  div h-[1] flex-row
+    span w-[12] " "
+    span flex-1 text-[#aa000d] "{s_path_status}"
+  div h-[1]
+  div h-[1] text-[#aa000a] "{label_prompt}"
+  div h-[3] border border-plain border-[#aa0009] bg-[#aa0001] text-[#aa0006] px-1 "{s_prompt}▏"
+  div flex-1
+  div h-[1] text-[#aa0008] "$ claude -n '{s_name}'"
+  div h-[1] flex-row
+    span flex-1 text-[#aa0008] "opens a kitty OS window"
+    span w-[10] bg-[#aa000b] text-[#aa0000] font-bold " ⏎ LAUNCH "
+    span w-[1] " "
+    span w-[11] text-[#aa0007] "esc cancel"
+
+--- EmptyState
+div w-full h-full flex-col bg-[#aa0000]
+  div flex-1
+  div h-[1] text-center font-bold text-[#aa0006] "Nothing needs you."
+  div h-[1] text-center text-[#aa0008] "{empty_sub}"
+  div h-[2]
+
+--- Splash
+div w-full h-full flex-col bg-[#bb0002]
+  div flex-1
+  div h-[1] text-center font-bold text-[#aa0006] "{brand}"
+  div h-[1] text-center text-[#aa000a] "{splash_sub}"
+  div h-[3]

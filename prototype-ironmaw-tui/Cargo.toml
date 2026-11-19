@@ -1,0 +1,26 @@
+# PROTOTYPE: throwaway. Answers "what does den look like in IRONMAW Oxide on
+# raudbjorn-tui, and how is the bear drawn?" See README.md. Not den itself.
+[package]
+name = "den-prototype-ironmaw"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[[bin]]
+name = "den-prototype"
+path = "src/main.rs"
+
+[dependencies]
+# Vendored unchanged from design-system@464835c (ADR-0001).
+raudbjorn-tui = { path = "vendor/raudbjorn-tui" }
+crepuscularity-tui = "=0.4.22"
+ratatui = "=0.30.2"
+crossterm = "=0.29.0"
+ratatui-image = "=12.0.0-rc.3"
+image = { version = "0.25.6", default-features = false, features = ["png"] }
+resvg = "0.50"
+serde_json = "1"
+
+# Standalone: not part of any parent workspace.
+[workspace]
