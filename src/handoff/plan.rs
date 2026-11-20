@@ -385,7 +385,12 @@ fn clash_branch(facts: &Facts) -> Option<String> {
 fn with_push_line(prompt: String, facts: &Facts, local: &str, remote: &Remote) -> String {
     match &facts.base {
         BaseRef::HeadBranch(branch) if !facts.fresh && local != branch => {
-            format!("{prompt} {PUSH_LINE_PREFIX} {} HEAD:{branch}", remote.name)
+            // Quoted: a branch may be named `fix/$USER`, which a shell expands.
+            format!(
+                "{prompt} {PUSH_LINE_PREFIX} {} {}",
+                command::shell_quote(&remote.name),
+                command::shell_quote(&format!("HEAD:{branch}"))
+            )
         }
         _ => prompt,
     }

@@ -536,6 +536,39 @@ fn start_fresh_on_a_pr_ends_the_prompt_with_how_to_push_back_to_the_prs_branch()
 }
 
 #[test]
+fn the_push_line_quotes_a_branch_name_a_shell_would_expand() {
+    // `fix/$USER` is a valid branch name; unquoted, following the line in a
+    // shell would push to `fix/<whoever>` instead (Codex review on #29).
+    let observed = observation().pull_request(
+        pr("octo/app", 11)
+            .author(ME)
+            .changes_requested()
+            .head_ref("fix/$USER"),
+    );
+    let mut harness = harness_observing(observed, |h| {
+        h.workspace
+            .set_remote_head(CLONE, "upstream", "fix/$USER", &format!("{:040x}", 11));
+    });
+    select(&mut harness, 11);
+    press(&mut harness, Key::Char('c'));
+    press(&mut harness, Key::Enter);
+    assert_eq!(sheet(&harness).status, LaunchStatus::Launched);
+    press(&mut harness, Key::Esc);
+
+    select(&mut harness, 11);
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::LiveJob);
+    press(&mut harness, Key::Char('f'));
+    let ready = sheet(&harness).clone();
+    assert_eq!(ready.status, LaunchStatus::Ready, "{}", messages(&ready));
+    let shown = ready.prompt.as_ref().expect("a prompt").text.clone();
+    assert!(
+        shown.ends_with("Push with: git push upstream 'HEAD:fix/$USER'"),
+        "{shown}"
+    );
+}
+
+#[test]
 fn a_plain_launch_on_the_prs_own_branch_has_no_push_line() {
     // Without a fresh start the Job is on `feature-7` itself: `git push` works.
     let mut harness = harness_with(|_| {});
