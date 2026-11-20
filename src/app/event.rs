@@ -5,6 +5,7 @@ use crate::{
     domain::Observation,
     handoff::{JobsCheck, LaunchReport, WorkspaceView},
     ports::SurveyFailure,
+    upstreams::UpstreamStoreError,
 };
 use jiff::Timestamp;
 
@@ -75,6 +76,10 @@ pub enum Event {
     LaunchFinished {
         id: LaunchId,
         report: Box<LaunchReport>,
+    },
+    /// The Upstream choices were saved, or why not.
+    UpstreamsStored {
+        outcome: Result<(), UpstreamStoreError>,
     },
     /// The recorded Jobs' worktrees were checked (#14), or why the Job records
     /// couldn't be read.

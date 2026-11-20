@@ -499,7 +499,8 @@ fn start_fresh_plans_a_distinct_worktree_branch_and_session_and_leaves_the_old_o
         .into_iter()
         .filter_map(|c| match c {
             WorkspaceCall::AddWorktree { add, .. } => Some(add.path),
-            WorkspaceCall::Fetch { .. } => None,
+            // Cloning is now another workspace effect; this assertion counts adds only.
+            WorkspaceCall::Fetch { .. } | WorkspaceCall::Clone { .. } => None,
         })
         .collect();
     assert_eq!(touched, [PathBuf::from(&fresh_worktree)]);

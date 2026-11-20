@@ -45,6 +45,9 @@ pub fn perform(effect: &Effect, ports: &Ports) -> Vec<Event> {
                 ports.clock.now(),
             )),
         }],
+        Effect::StoreUpstreams { upstreams } => vec![Event::UpstreamsStored {
+            outcome: ports.upstreams.store(upstreams),
+        }],
         Effect::CheckJobs => vec![Event::JobsChecked {
             outcome: ports
                 .jobs
