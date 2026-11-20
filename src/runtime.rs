@@ -13,8 +13,12 @@ use std::{
     thread,
 };
 
-/// How many Effects may wait for the worker before new ones are refused.
+/// How many Effects the worker's channel holds.
 const EFFECT_QUEUE_CAPACITY: usize = 16;
+/// How many more Effects may wait on the UI side while the channel is full,
+/// before new ones are refused. Effects follow keypresses, so reaching this
+/// means the worker has been stuck for a long time.
+const MAX_WAITING_EFFECTS: usize = 1024;
 /// How many finished-operation Events may wait for the UI thread.
 const EVENT_QUEUE_CAPACITY: usize = 16;
 
@@ -52,6 +56,9 @@ pub fn settle(app: &mut App, event: Event, ports: &Ports) -> (ViewModel, Vec<Eff
 pub struct Worker {
     effects: SyncSender<Effect>,
     events: Receiver<Event>,
+    /// Effects the channel could not take yet, oldest first. The App already
+    /// waits for their Events, so they are kept and sent in order, never dropped.
+    waiting: VecDeque<Effect>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -78,15 +85,45 @@ impl Worker {
         Self {
             effects: effect_tx,
             events: event_rx,
+            waiting: VecDeque::new(),
         }
     }
 
-    /// Queues an Effect for the worker without blocking the UI.
-    pub fn submit(&self, effect: Effect) -> Result<(), WorkerError> {
-        self.effects.try_send(effect).map_err(|e| match e {
-            TrySendError::Full(_) => WorkerError::Busy,
-            TrySendError::Disconnected(_) => WorkerError::Stopped,
-        })
+    /// Queues an Effect for the worker without blocking the UI. While the
+    /// worker's channel is full it waits here, after any earlier ones, until
+    /// [`Worker::flush`] can send it. `Busy` only when [`MAX_WAITING_EFFECTS`]
+    /// already wait: then `effect` is dropped.
+    pub fn submit(&mut self, effect: Effect) -> Result<(), WorkerError> {
+        if self.waiting.len() >= MAX_WAITING_EFFECTS {
+            return Err(WorkerError::Busy);
+        }
+        self.waiting.push_back(effect);
+        self.flush()
+    }
+
+    /// Sends the waiting Effects, in order, until the channel is full. The UI
+    /// loop calls it on every pass so they go as soon as the worker has room.
+    pub fn flush(&mut self) -> Result<(), WorkerError> {
+        while let Some(effect) = self.waiting.pop_front() {
+            match self.effects.try_send(effect) {
+                Ok(()) => {}
+                Err(TrySendError::Full(effect)) => {
+                    self.waiting.push_front(effect);
+                    return Ok(());
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    // Nothing will ever perform them.
+                    self.waiting.clear();
+                    return Err(WorkerError::Stopped);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How many Effects wait for room in the worker's channel.
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
     }
 
     /// Events the worker has finished, without waiting.

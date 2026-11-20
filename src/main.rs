@@ -278,7 +278,7 @@ enum Flow {
 }
 
 /// Hands Effects to the worker (or the log); reports whether one asked to quit.
-fn dispatch(effects: Vec<Effect>, worker: &Worker) -> Flow {
+fn dispatch(effects: Vec<Effect>, worker: &mut Worker) -> Flow {
     let mut flow = Flow::Continue;
     for effect in effects {
         match effect {
@@ -286,7 +286,7 @@ fn dispatch(effects: Vec<Effect>, worker: &Worker) -> Flow {
             Effect::Log(record) => runtime::log(&record),
             other => {
                 if let Err(error) = worker.submit(other) {
-                    tracing::error!(%error, "could not queue an effect");
+                    tracing::error!(%error, waiting = worker.waiting(), "could not queue an effect");
                 }
             }
         }
@@ -300,11 +300,11 @@ fn run_interactive(
     ports: Ports,
     graphics: Option<Graphics>,
 ) -> Result<(), DenError> {
-    let worker = Worker::start(ports);
+    let mut worker = Worker::start(ports);
     let mut session = TerminalSession::start()?;
     // Before any input is read: the terminal answers the query on stdin.
     let mut bear = BearArt::detect(theme.profile(), graphics);
-    let outcome = event_loop(&mut session, theme, &mut app, &worker, &mut bear);
+    let outcome = event_loop(&mut session, theme, &mut app, &mut worker, &mut bear);
     let restored = session.finish();
     match (outcome, restored) {
         (Ok(()), Ok(())) => Ok(()),
@@ -321,7 +321,7 @@ fn event_loop(
     session: &mut TerminalSession,
     theme: &Theme,
     app: &mut App,
-    worker: &Worker,
+    worker: &mut Worker,
     bear: &mut BearArt,
 ) -> Result<(), DenError> {
     let size = session.terminal().size()?;
@@ -345,6 +345,10 @@ fn event_loop(
         // A termination signal ends the loop so the terminal gets restored.
         if let Some(signal) = session.termination_signal() {
             return Err(DenError::Signalled(signal));
+        }
+        // Effects the worker had no room for go as soon as it has.
+        if let Err(error) = worker.flush() {
+            tracing::error!(%error, "could not hand waiting effects to the worker");
         }
         let mut incoming: Vec<Event> = worker.finished().collect();
         if last_tick.elapsed() >= Duration::from_secs(TICK_SECS) {
