@@ -870,3 +870,26 @@ fn the_sheet_shows_its_keys_in_the_footer_and_c_is_offered_on_the_list() {
         ["⏎ done", "←→ move", "⌫ delete", "esc done"]
     );
 }
+
+#[test]
+fn pr_head_repository_casing_preserves_same_repository_tracking() {
+    let mut observed = observation().build();
+    observed.pull_requests[0].head_repo = Some(den::domain::RepoId::new("OcTo", "APP"));
+    let mut harness = started(launch_config(&[]), observed);
+    with_upstream_clone(&harness);
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::Ready);
+    press(&mut harness, Key::Enter);
+    let plans = launch_plans(&harness);
+    assert_eq!(
+        plans[0].base.reference,
+        den::handoff::BaseRef::HeadBranch("feature-7".into())
+    );
+    assert_eq!(
+        plans[0].branch.start,
+        BranchStart::New {
+            tracking: "upstream/feature-7".into()
+        }
+    );
+    assert_eq!(sheet(&harness).status, LaunchStatus::Launched);
+}

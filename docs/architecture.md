@@ -83,9 +83,10 @@ own keys.
 
 PR list coverage (`PullRequests`) and follow-up coverage (`PullRequestDetails`)
 are separate. Missing checks or reviews still mark the item incomplete, but a
-fully read open-PR list can remove closed PRs from the cache. Successful Branch
+fully read open-PR list can remove closed PRs from the cache. Issue links use
+`IssueDetails` for the same reason: truncated links cannot retain closed Issues. Successful Branch
 and Run reads record complete per-Repo entries even when the Owner list is
-partial. Cache format 4 rejects older snapshots and rebuilds them with a fresh
+partial. Cache format 5 rejects older snapshots and rebuilds them with a fresh
 survey; Job and Upstream state formats are unchanged.
 
 ## Where each ticket plugs in

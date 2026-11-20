@@ -334,11 +334,11 @@ fn more_links_than_read_or_unreadable_links_mark_the_links_incomplete() {
 }
 
 /// GitHub says there are more linked PRs than den asked for, with no error at
-/// all: den stopped reading them on purpose, so the Repo's Issues are partial,
+/// all: the detail source is partial while open-Issue enumeration is complete.
 /// naming the Issues whose links were cut short (an unread open PR could take
 /// the Issue's Next Step away).
 #[test]
-fn links_cut_short_without_any_error_make_the_repos_issues_partial() {
+fn truncated_links_do_not_keep_closed_issues_but_an_incomplete_issue_list_does() {
     let gql = ScriptedGraphQl::new(|request| {
         if let Some(answer) = non_issue_answers(request) {
             return answer;
@@ -369,11 +369,58 @@ fn links_cut_short_without_any_error_make_the_repos_issues_partial() {
     assert!(find(&observation, "octo/app", 3).linked_prs_complete);
     assert!(!find(&observation, "octo/app", 5).linked_prs_complete);
     assert_eq!(
-        state(&observation, issues_of("octo/app")),
+        state(
+            &observation,
+            Source::Repo {
+                repo: repo_id("octo/app"),
+                kind: SourceKind::IssueDetails
+            }
+        ),
         SourceState::Partial(Incompleteness::PaginationStopped {
             pages_read: 1,
             reason: "more linked PRs than den reads on #1, #5".to_owned(),
         })
+    );
+    // Complete enumeration must expire closed Issues despite unread nested links.
+    assert_eq!(
+        state(&observation, issues_of("octo/app")),
+        SourceState::Complete
+    );
+    assert!(
+        observation
+            .coverage
+            .applicable_to(&observation.issues[0].id())
+            .iter()
+            .any(|entry| !entry.state.is_complete())
+    );
+    let mut earlier = observation.clone();
+    let mut closed = earlier.issues[0].clone();
+    closed.number = 999;
+    earlier.issues.push(closed);
+    let earlier = den::cache::CachedObservation::fresh(earlier);
+    let merged = den::cache::merge(Some(earlier.clone()), observation.clone());
+    assert!(
+        !merged
+            .observation
+            .issues
+            .iter()
+            .any(|issue| issue.number == 999)
+    );
+    let mut partial = observation;
+    partial.coverage.record(
+        issues_of("octo/app"),
+        SourceState::Partial(Incompleteness::PaginationStopped {
+            pages_read: 1,
+            reason: "lost next Issue page".into(),
+        }),
+    );
+    let merged = den::cache::merge(Some(earlier), partial);
+    assert!(
+        merged
+            .observation
+            .issues
+            .iter()
+            .any(|issue| issue.number == 999)
     );
 }
 
