@@ -64,7 +64,7 @@ impl InspectRequest {
     /// Main Clone search and no launch facts. `None` when den has no facts
     /// about the Job's target Repo or the worktree path has no folder name.
     pub fn for_job(job: &JobRecord, observation: &Observation) -> Option<Self> {
-        let target = observation.repo(&job.target)?;
+        let target = observation.repo_or_upstream(&job.target)?;
         let worktree_name = job.worktree.file_name()?.to_string_lossy().into_owned();
         Some(Self {
             item: job.work_item.clone(),

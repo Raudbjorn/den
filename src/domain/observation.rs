@@ -91,4 +91,17 @@ impl Observation {
     pub fn repo(&self, id: &RepoId) -> Option<&Repo> {
         self.repos.iter().find(|r| &r.id == id)
     }
+
+    /// `id`'s facts: a surveyed Repo, or an Upstream den sees only as a
+    /// fork's `parent` (its Owner isn't watched). Matched as GitHub names
+    /// Repos, case-insensitively: a Job's record may spell them as the config
+    /// did when it was launched.
+    pub fn repo_or_upstream(&self, id: &RepoId) -> Option<&Repo> {
+        self.repos.iter().find(|r| r.id.same(id)).or_else(|| {
+            self.repos
+                .iter()
+                .filter_map(Repo::upstream)
+                .find(|upstream| upstream.id.same(id))
+        })
+    }
 }

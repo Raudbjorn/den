@@ -15,7 +15,10 @@ use den::{
         view_model::{LaunchSheet, LaunchStatus, Overlay, SidebarRow, Tone, ViewModel},
     },
     config::Config,
-    domain::{Observation, UpstreamTargets},
+    domain::{
+        Observation, UpstreamTargets,
+        facts::{LinkKind, LinkedPrState},
+    },
     handoff::{BaseRef, BranchStart, LaunchPlan},
     ordering::Scope,
     ports::{WorktreeAdd, WorktreeStart},
@@ -1053,6 +1056,42 @@ fn an_edited_prompt_survives_a_moved_head_and_then_a_target_round_trip() {
     press(&mut harness, Key::Char('u'));
     press(&mut harness, Key::Char('u'));
     assert_eq!(prompt_text(&harness), edited_prompt);
+}
+
+#[test]
+fn a_live_job_on_the_upstream_stays_reopenable_once_its_issue_has_no_next_step() {
+    // Only the fork's Owner is watched, so den knows the Upstream only as the
+    // fork's `parent`, not as a surveyed Repo (Codex review on #42). A Job
+    // launched there is still found to reopen when a fresh launch is refused.
+    let store = Arc::new(FakeUpstreams::holding(targets(&[FORK])));
+    let observed = |linked: bool| {
+        let mut issue_9 = issue(FORK, 9).assignee(ME).label("feature");
+        if linked {
+            issue_9 = issue_9.linked(LinkKind::ManualLink, FORK, 7, LinkedPrState::Open);
+        }
+        ObservationBuilder::new()
+            .owner("octo")
+            .fork(FORK, Some(UPSTREAM))
+            .issue(issue_9)
+            .build()
+    };
+    let mut harness = started_with(&store, observed(false));
+    fork_clone(&harness);
+    open_sheet(&mut harness, ISSUE_9);
+    assert_eq!(target(sheet(&harness)).0, format!("upstream → {UPSTREAM}"));
+    press(&mut harness, Key::Enter);
+    assert_eq!(sheet(&harness).status, LaunchStatus::Launched);
+    press(&mut harness, Key::Esc);
+
+    // An open PR now links the Issue: it has no Next Step of its own.
+    harness.answer(Ok(observed(true)));
+    press(&mut harness, Key::Char('r'));
+    open_sheet(&mut harness, ISSUE_9);
+    let asked = sheet(&harness).clone();
+    assert_eq!(asked.next_step, "none");
+    assert_eq!(asked.status, LaunchStatus::LiveJob, "{}", messages(&asked));
+    press(&mut harness, Key::Char('o'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::ReopenReady);
 }
 
 #[test]
