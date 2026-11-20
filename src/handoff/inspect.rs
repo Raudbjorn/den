@@ -49,11 +49,11 @@ impl InspectRequest {
     #[must_use]
     pub fn beside_live_job(mut self, n: u32) -> Self {
         self.worktree_name =
-            names::suffixed_within(&self.worktree_name, n, names::MAX_WORKTREE_NAME_CHARS);
-        self.branch = names::suffixed_within(&self.branch, n, MAX_FRESH_BRANCH_CHARS);
+            names::suffixed(&self.worktree_name, n, names::MAX_WORKTREE_NAME_CHARS);
+        self.branch = names::suffixed(&self.branch, n, MAX_FRESH_BRANCH_CHARS);
         self.clash_branch = self
             .clash_branch
-            .map(|branch| names::suffixed_within(&branch, n, MAX_FRESH_BRANCH_CHARS));
+            .map(|branch| names::suffixed(&branch, n, MAX_FRESH_BRANCH_CHARS));
         self
     }
 

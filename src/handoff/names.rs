@@ -41,11 +41,14 @@ pub fn pr_session_name(repo: &RepoId, number: u64, step: NextStep) -> String {
     )
 }
 
-/// `name` with a numeric suffix, `<name>-<n>`, for a Job started fresh beside a
-/// Live Job (#14). `name` is already clean (from [`worktree_name`],
-/// [`pr_session_name`] or a branch name); it is shortened, never the suffix, so
-/// the result stays within `max_chars` and stays distinct.
-pub fn suffixed_within(name: &str, n: u32, max_chars: usize) -> String {
+/// `name` with the numeric suffix `n`, `<name>-<n>`: den's one suffix rule,
+/// for worktree names, branches and session names alike, whether the name is
+/// taken by another Work Item's Job (#12) or the Job starts fresh beside a
+/// Live Job of the same Work Item (#14). `name` is already clean (from
+/// [`worktree_name`], [`pr_session_name`] or a branch name); it is shortened,
+/// never the suffix, so the result stays within `max_chars` and stays distinct
+/// (`implement_9-x-2`).
+pub fn suffixed(name: &str, n: u32, max_chars: usize) -> String {
     let suffix = format!("-{n}");
     let room = max_chars.saturating_sub(suffix.chars().count());
     let base: String = name.chars().take(room).collect();
@@ -158,11 +161,6 @@ fn within_slug_limit(mut words: impl Iterator<Item = String>) -> Option<String> 
     Some(joined)
 }
 
-/// `name` with numeric suffix `n`: `implement_9-x-2`.
-pub fn suffixed(name: &str, n: u32) -> String {
-    format!("{name}-{n}")
-}
-
 /// A name no other Work Item's Job has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreeName {
@@ -180,8 +178,10 @@ pub struct FreeName {
 /// Work Items' Jobs hold a name (empty when it is free).
 pub fn free_name(wanted: &str, taken: impl Fn(&str) -> Vec<WorkItemId>) -> Option<FreeName> {
     let mut passed_over: Vec<WorkItemId> = Vec::new();
-    let candidates = std::iter::once((wanted.to_owned(), None))
-        .chain((FIRST_NAME_SUFFIX..=MAX_NAME_SUFFIX).map(|n| (suffixed(wanted, n), Some(n))));
+    let candidates = std::iter::once((wanted.to_owned(), None)).chain(
+        (FIRST_NAME_SUFFIX..=MAX_NAME_SUFFIX)
+            .map(|n| (suffixed(wanted, n, MAX_WORKTREE_NAME_CHARS), Some(n))),
+    );
     for (candidate, suffix) in candidates {
         let holders = taken(&candidate);
         if holders.is_empty() {

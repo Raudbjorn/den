@@ -201,7 +201,7 @@ pub fn plan(input: &PlanInput<'_>) -> Result<LaunchPlan, Refusal> {
     // Starting fresh beside a Live Job (#14) suffixes the worktree name, the
     // local branch and the session, before any other collision is considered.
     let beside_live_job = |name: String, max_chars: usize| match input.fresh {
-        Some(n) => names::suffixed_within(&name, n, max_chars),
+        Some(n) => names::suffixed(&name, n, max_chars),
         None => name,
     };
     // The worktree name: suffixed (again) when other Work Items' Jobs have it.
@@ -329,7 +329,7 @@ pub fn plan(input: &PlanInput<'_>) -> Result<LaunchPlan, Refusal> {
         names::MAX_SESSION_NAME_CHARS,
     );
     let session = match named.as_ref().and_then(|free| free.suffix) {
-        Some(n) => names::suffixed_within(&session, n, names::MAX_SESSION_NAME_CHARS),
+        Some(n) => names::suffixed(&session, n, names::MAX_SESSION_NAME_CHARS),
         None => session,
     };
     let renamed = named
