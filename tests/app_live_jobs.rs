@@ -679,6 +679,41 @@ fn a_live_job_stays_reopenable_while_its_pr_has_no_next_step() {
 }
 
 #[test]
+fn a_job_recorded_under_an_owner_s_old_casing_is_still_this_work_item_s_live_job() {
+    // The config said `Octo` when PR #7's Job was launched; it says `octo` now
+    // (Codex review on #42). GitHub names Repos case-insensitively, so the
+    // Job is still PR #7's: marked Live, and the sheet offers to reopen it
+    // rather than refusing over its worktree.
+    let old = RepoId::new("Octo", "App");
+    let mut harness = harness_with(|h| {
+        // As live_job(h, 7), but recorded under the old spelling.
+        h.workspace.add_existing(&worktree(7));
+        h.workspace
+            .register_worktree(CLONE, &worktree(7), Some("feature-7"));
+        h.workspace.set_local_branch(
+            CLONE,
+            "feature-7",
+            "2222222222222222222222222222222222222222",
+        );
+        h.jobs.holding(JobRecord {
+            work_item: WorkItemId::PullRequest {
+                repo: old.clone(),
+                number: 7,
+            },
+            target: old,
+            ..job(7)
+        });
+    });
+    select(&mut harness, 7);
+    press(&mut harness, Key::Char('c'));
+    let asked = sheet(&harness).clone();
+    assert_eq!(asked.status, LaunchStatus::LiveJob, "{}", messages(&asked));
+    assert_eq!(field(&asked, "SESSION").0, SESSION_7);
+    press(&mut harness, Key::Esc);
+    assert_eq!(marker(&harness.view, 7), Some(JobMarker::Live));
+}
+
+#[test]
 fn without_a_next_step_a_job_that_is_no_longer_live_is_refused_as_before() {
     let mut harness = harness_observing(waiting_for_checks(), |h| live_job(h, 7));
     select(&mut harness, 7);

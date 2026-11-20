@@ -26,6 +26,7 @@ use super::{
 use crate::{
     domain::WorkItemId,
     jobs::JobRecord,
+    ordering::same_work_item,
     ports::{Launcher, Workspace},
 };
 use std::{
@@ -138,17 +139,23 @@ pub fn classify(
     }
 }
 
-/// The newest record per Work Item and worktree, newest first.
+/// The newest record per Work Item and worktree, newest first. Records of
+/// one Work Item under different spellings of its Repo count as one.
 fn latest(jobs: &[JobRecord]) -> Vec<&JobRecord> {
     let mut sorted: Vec<&JobRecord> = jobs.iter().collect();
     // Stable: among equal times the later record (appended last) wins.
     sorted.reverse();
     sorted.sort_by_key(|job| std::cmp::Reverse(job.launched_at));
-    let mut seen = BTreeSet::new();
-    sorted
-        .into_iter()
-        .filter(|job| seen.insert((job.work_item.to_string(), job.worktree.clone())))
-        .collect()
+    let mut kept: Vec<&JobRecord> = Vec::new();
+    for job in sorted {
+        let seen = kept
+            .iter()
+            .any(|k| k.worktree == job.worktree && same_work_item(&k.work_item, &job.work_item));
+        if !seen {
+            kept.push(job);
+        }
+    }
+    kept
 }
 
 /// Checks the worktrees of `jobs` (the newest [`MAX_JOBS_CHECKED`] of them)
@@ -192,7 +199,11 @@ pub fn check_jobs(jobs: &[JobRecord], workspace: &dyn Workspace, budget: Duratio
 /// The check that says most about `item`'s Jobs: its newest Live Job, else
 /// its newest unknown one, else its newest missing one; `None` without Jobs.
 pub fn most_telling<'a>(checks: &'a [JobCheck], item: &WorkItemId) -> Option<&'a JobCheck> {
-    let mine = || checks.iter().filter(|c| &c.job.work_item == item);
+    let mine = || {
+        checks
+            .iter()
+            .filter(|c| same_work_item(&c.job.work_item, item))
+    };
     mine()
         .find(|c| c.is_live())
         .or_else(|| mine().find(|c| matches!(c.state, WorktreeState::Unknown(_))))

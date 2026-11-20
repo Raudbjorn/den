@@ -13,6 +13,7 @@ use super::{
 use crate::{
     domain::{Observation, RepoId, WorkItemId},
     jobs::JobRecord,
+    ordering::same_work_item,
     ports::{JobStore, Launcher, Workspace},
 };
 use std::{path::PathBuf, time::Duration};
@@ -197,7 +198,7 @@ pub fn inspect(
         Ok(records) => {
             let mine: Vec<JobRecord> = records
                 .iter()
-                .filter(|job| job.work_item == request.item)
+                .filter(|job| same_work_item(&job.work_item, &request.item))
                 .cloned()
                 .collect();
             live::check_jobs(&mine, workspace, Duration::from_secs(JOB_CHECK_BUDGET_SECS)).checks
