@@ -271,6 +271,7 @@ fn clone_plan(root: &Path, url: &str, tip: &str) -> LaunchPlan {
         branch: JobBranch {
             name: "fix-ci_ci".to_owned(),
             start: BranchStart::Fresh,
+            renamed_from: None,
         },
         worktree: handoff::worktree_path(&clone, "fix-ci_ci"),
         renamed: None,
@@ -371,6 +372,7 @@ fn a_pr_on_the_default_branch_can_launch_from_a_clone_created_for_it() {
         start: BranchStart::New {
             tracking: "origin/main".into(),
         },
+        renamed_from: None,
     };
     plan.worktree = handoff::worktree_path(&plan.main_clone.path, "main");
     let launcher = RecordingLauncher::default();
