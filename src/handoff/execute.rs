@@ -153,9 +153,25 @@ fn run(
         BranchStart::New { .. }
             if matches!(plan.main_clone.source, CloneSource::ToClone { .. }) =>
         {
-            WorktreeStart::ClonedBranchTracking { start: tracking }
+            WorktreeStart::ClonedBranchTracking {
+                remote: plan.remote.name.clone(),
+                branch: plan
+                    .base
+                    .reference
+                    .branch()
+                    .unwrap_or(&plan.branch.name)
+                    .to_owned(),
+            }
         }
-        BranchStart::New { .. } => WorktreeStart::NewBranchTracking { start: tracking },
+        BranchStart::New { .. } => WorktreeStart::NewBranchTracking {
+            remote: plan.remote.name.clone(),
+            branch: plan
+                .base
+                .reference
+                .branch()
+                .unwrap_or(&plan.branch.name)
+                .to_owned(),
+        },
         BranchStart::Existing => WorktreeStart::ExistingBranch,
         BranchStart::NewUntracked | BranchStart::Fresh => {
             WorktreeStart::NewBranch { start: tracking }

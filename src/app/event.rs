@@ -45,6 +45,11 @@ pub enum Event {
         now: Timestamp,
     },
     Key(Key),
+    /// The worker did not accept this operation; no completion will arrive.
+    EffectRejected {
+        effect: Box<super::Effect>,
+        error: String,
+    },
     /// The terminal's size, in cells: sent once at start (before `Started` is
     /// fine) and whenever it changes. Until then den assumes its design size.
     Resized {

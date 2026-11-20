@@ -285,7 +285,8 @@ fn a_branch_launch_works_on_the_existing_branch() {
                     path: worktree(CLONE, "feature-login"),
                     branch: "feature/login".to_owned(),
                     start: WorktreeStart::NewBranchTracking {
-                        start: "refs/remotes/origin/feature/login".to_owned()
+                        remote: "origin".to_owned(),
+                        branch: "feature/login".to_owned()
                     },
                 },
             },

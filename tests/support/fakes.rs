@@ -431,11 +431,20 @@ impl Workspace for FakeWorkspace {
         });
         Self::failure(&state, "add_worktree")?;
         let fake = state.clones.get_mut(clone).ok_or_else(|| no_clone(clone))?;
-        if let WorktreeStart::NewBranchTracking { start }
-        | WorktreeStart::ClonedBranchTracking { start }
-        | WorktreeStart::NewBranch { start } = &add.start
-        {
-            let commit = fake.refs.get(start).cloned().expect("the start ref exists");
+        let start = match &add.start {
+            WorktreeStart::NewBranchTracking { remote, branch }
+            | WorktreeStart::ClonedBranchTracking { remote, branch } => {
+                Some(format!("refs/remotes/{remote}/{branch}"))
+            }
+            WorktreeStart::NewBranch { start } => Some(start.clone()),
+            WorktreeStart::ExistingBranch => None,
+        };
+        if let Some(start) = start {
+            let commit = fake
+                .refs
+                .get(&start)
+                .cloned()
+                .expect("the start ref exists");
             fake.refs
                 .insert(format!("refs/heads/{}", add.branch), commit);
         }

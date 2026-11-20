@@ -780,3 +780,37 @@ fn an_edited_prompt_survives_a_moved_head_and_then_a_target_round_trip() {
     press(&mut harness, Key::Char('u'));
     assert_eq!(prompt_text(&harness), edited_prompt);
 }
+
+#[test]
+fn a_cross_repo_head_on_main_gets_a_distinct_branch_before_cloning() {
+    let mut observation = ObservationBuilder::new()
+        .owner("octo")
+        .repo("octo/app")
+        .pull_request(
+            pr("octo/app", 7)
+                .author(ME)
+                .changes_requested()
+                .head_from("someone/app"),
+        )
+        .build();
+    observation.pull_requests[0].head_ref = "main".to_owned();
+    let mut harness = started_with(&Arc::new(FakeUpstreams::default()), observation);
+    harness
+        .workspace
+        .add_existing("/home/me/dev/other/notes.txt");
+    harness
+        .workspace
+        .host_pull_head("https://github.com/octo/app", 7, HEAD_7);
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(
+        sheet(&harness).status,
+        LaunchStatus::Ready,
+        "{}",
+        messages(sheet(&harness))
+    );
+    press(&mut harness, Key::Enter);
+    let plans = launch_plans(&harness);
+    assert_eq!(plans[0].branch.name, "pr-7-main");
+    assert!(plans[0].clones());
+    assert_eq!(sheet(&harness).status, LaunchStatus::Launched);
+}

@@ -198,7 +198,11 @@ pub fn check_jobs(jobs: &[JobRecord], workspace: &dyn Workspace, budget: Duratio
 /// The check that says most about `item`'s Jobs: its newest Live Job, else
 /// its newest unknown one, else its newest missing one; `None` without Jobs.
 pub fn most_telling<'a>(checks: &'a [JobCheck], item: &WorkItemId) -> Option<&'a JobCheck> {
-    let mine = || checks.iter().filter(|c| &c.job.work_item == item);
+    let mine = || {
+        checks
+            .iter()
+            .filter(|c| crate::ordering::same_work_item(&c.job.work_item, item))
+    };
     mine()
         .find(|c| c.is_live())
         .or_else(|| mine().find(|c| matches!(c.state, WorktreeState::Unknown(_))))

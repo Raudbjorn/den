@@ -735,3 +735,116 @@ fn the_live_job_marker_is_a_teal_glyph_before_the_title_and_unknown_is_amber() {
         .title;
     assert!(text.contains(&format!("* {title_7}")), "{text}");
 }
+
+#[test]
+fn owner_and_repo_case_changes_keep_live_jobs_reopenable() {
+    let observed = ObservationBuilder::new()
+        .owner("OcTo")
+        .repo("OcTo/APP")
+        .pull_request(pr("OcTo/APP", 7).author(ME).changes_requested());
+    let mut harness = harness_observing(observed, |h| live_job(h, 7));
+    assert_eq!(harness.view.list.rows[0].job, Some(JobMarker::Live));
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::LiveJob);
+    press(&mut harness, Key::Char('o'));
+    press(&mut harness, Key::Enter);
+    assert_eq!(sheet(&harness).status, LaunchStatus::Reopened);
+    assert!(harness.workspace.calls().is_empty());
+    assert_eq!(harness.launcher.windows().len(), 1);
+
+    // The same comparison must not fold branch-name case.
+    let mut recorded = job(7);
+    recorded.work_item = WorkItemId::Branch {
+        repo: RepoId::new("octo", "app"),
+        name: "Feature".into(),
+    };
+    let checks = [den::handoff::JobCheck {
+        job: recorded,
+        state: den::handoff::WorktreeState::Present,
+    }];
+    let other = WorkItemId::Branch {
+        repo: RepoId::new("OCTO", "APP"),
+        name: "feature".into(),
+    };
+    assert!(den::handoff::live::most_telling(&checks, &other).is_none());
+}
+
+#[test]
+fn a_job_in_an_embedded_upstream_reopens_when_its_issue_has_no_next_step() {
+    use den::domain::facts::{LinkKind, LinkedPrState};
+    use support::build::issue;
+    let observed = ObservationBuilder::new()
+        .owner("octo")
+        .fork("octo/app", Some("parent/app"))
+        .issue(issue("octo/app", 9).assignee(ME).linked(
+            LinkKind::ManualLink,
+            "parent/app",
+            10,
+            LinkedPrState::Open,
+        ));
+    let mut harness = harness_observing(observed, |h| {
+        let mut recorded = job(7);
+        recorded.work_item = WorkItemId::Issue {
+            repo: RepoId::new("octo", "app"),
+            number: 9,
+        };
+        recorded.target = RepoId::new("parent", "app");
+        h.jobs.holding(recorded);
+        h.workspace
+            .add_clone(CLONE, &[("upstream", "https://github.com/parent/app")]);
+        h.workspace.add_existing(&worktree(7));
+        h.workspace
+            .register_worktree(CLONE, &worktree(7), Some("feature-7"));
+    });
+    assert!(harness.view.list.rows[0].next_step.is_none());
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(
+        sheet(&harness).status,
+        LaunchStatus::LiveJob,
+        "{}",
+        messages(sheet(&harness))
+    );
+    press(&mut harness, Key::Char('o'));
+    press(&mut harness, Key::Enter);
+    assert_eq!(sheet(&harness).status, LaunchStatus::Reopened);
+    assert!(harness.workspace.calls().is_empty());
+}
+
+#[test]
+fn rejected_inspections_and_launches_leave_pending_states_and_unsaved_choices_are_visible() {
+    let mut harness = harness_with(|_| {});
+    select(&mut harness, 7);
+    let rejected = harness
+        .send(Event::Key(Key::Char('c')))
+        .into_iter()
+        .find(|e| matches!(e, Effect::InspectLaunch { .. }))
+        .unwrap();
+    let error = den::runtime::WorkerError::Busy.to_string();
+    harness.send(Event::EffectRejected {
+        effect: Box::new(rejected),
+        error: error.clone(),
+    });
+    assert_eq!(sheet(&harness).status, LaunchStatus::Refused);
+    assert!(messages(sheet(&harness)).contains(&error));
+    press(&mut harness, Key::Esc);
+    press(&mut harness, Key::Char('c'));
+    let rejected = harness
+        .send(Event::Key(Key::Enter))
+        .into_iter()
+        .find(|e| matches!(e, Effect::Launch { .. }))
+        .unwrap();
+    harness.send(Event::EffectRejected {
+        effect: Box::new(rejected),
+        error: error.clone(),
+    });
+    assert_eq!(sheet(&harness).status, LaunchStatus::Refused);
+    assert!(harness.workspace.calls().is_empty());
+    assert!(harness.launcher.windows().is_empty());
+    harness.send(Event::EffectRejected {
+        effect: Box::new(Effect::StoreUpstreams {
+            upstreams: den::domain::UpstreamTargets::default(),
+        }),
+        error,
+    });
+    assert!(format!("{:?}", harness.view.header).contains("Upstream choice not saved"));
+}

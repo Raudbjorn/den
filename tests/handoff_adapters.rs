@@ -871,3 +871,58 @@ fn reusing_a_branch_requires_the_selected_remote_and_branch_before_any_launch_ch
         "upstream/feature/x"
     );
 }
+
+#[test]
+fn fresh_local_branches_track_the_original_remote_branch_in_a_single_branch_clone() {
+    let (temp, root, _, url, head) = temp_repos();
+    let clone = root.join("single");
+    git(
+        &root,
+        &[
+            "clone",
+            "--single-branch",
+            "--branch",
+            "main",
+            "--origin",
+            "fork/upstream",
+            &url,
+            clone.to_str().unwrap(),
+        ],
+    );
+    let mut plan = plan_for(&clone, &url, &head);
+    plan.remote.name = "fork/upstream".to_owned();
+    plan.branch.start = BranchStart::New {
+        tracking: "fork/upstream/feature/x".to_owned(),
+    };
+    plan.branch.name = "feature/x-2".to_owned();
+    plan.worktree = handoff::worktree_path(&clone, "feature-x-2");
+    // A fresh Job must map and track feature/x, never feature/x-2.
+    let launcher = RecordingLauncher::default();
+    let jobs = FileJobStore::new(temp.path().join("state/jobs.json"));
+    let report = handoff::execute(
+        &plan,
+        &GitWorkspace::new(),
+        &launcher,
+        &jobs,
+        "2026-11-20T10:00:00Z".parse().unwrap(),
+    );
+    assert!(
+        matches!(report.outcome, LaunchOutcome::Launched { .. }),
+        "{report:?}"
+    );
+    assert_eq!(git(&plan.worktree, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git(
+            &plan.worktree,
+            &["rev-parse", "--abbrev-ref", "@{upstream}"]
+        ),
+        "fork/upstream/feature/x"
+    );
+    assert!(
+        git(
+            &clone,
+            &["config", "--get-all", "remote.fork/upstream.fetch"]
+        )
+        .contains("+refs/heads/main:refs/remotes/fork/upstream/main")
+    );
+}

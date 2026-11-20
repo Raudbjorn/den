@@ -354,18 +354,12 @@ impl Workspace for GitWorkspace {
             )
         };
         let invocation = match &add.start {
-            WorktreeStart::NewBranchTracking { start }
-            | WorktreeStart::ClonedBranchTracking { start } => {
-                let remote = start
-                    .strip_prefix("refs/remotes/")
-                    .and_then(|r| r.strip_suffix(&format!("/{}", add.branch)))
-                    .ok_or_else(|| WorkspaceError {
-                        operation: operation(),
-                        detail: "the tracking ref does not name the Job's branch".to_owned(),
-                    })?;
+            WorktreeStart::NewBranchTracking { remote, branch }
+            | WorktreeStart::ClonedBranchTracking { remote, branch } => {
                 let remote = checked_remote(remote, operation)?;
+                let start = format!("refs/remotes/{remote}/{branch}");
                 // Explicit fetches do not extend a single-branch clone's mapping.
-                let mapping = format!("+refs/heads/{}:{start}", add.branch);
+                let mapping = format!("+refs/heads/{branch}:{start}");
                 let mappings = self.run(
                     &self.git(clone).args([
                         "config",
@@ -388,13 +382,9 @@ impl Workspace for GitWorkspace {
                     .any(|m| m == mapping || m == wildcard)
                 {
                     self.run_ok(
-                        &self.git(clone).args([
-                            "remote",
-                            "set-branches",
-                            "--add",
-                            remote,
-                            &add.branch,
-                        ]),
+                        &self
+                            .git(clone)
+                            .args(["remote", "set-branches", "--add", remote, branch]),
                         operation,
                         GIT_TIMEOUT_SECS,
                     )?;
@@ -405,13 +395,13 @@ impl Workspace for GitWorkspace {
                     None
                 };
                 if let Some(commit) = existing {
-                    if self.resolve(clone, start)?.as_ref() != Some(&commit) {
+                    if self.resolve(clone, &start)?.as_ref() != Some(&commit) {
                         return Err(WorkspaceError {
                             operation: operation(),
                             detail: "the cloned branch differs from the fetched head".to_owned(),
                         });
                     }
-                    self.check_tracking(clone, &add.branch, remote, &add.branch)?;
+                    self.check_tracking(clone, &add.branch, remote, branch)?;
                     self.run_ok(
                         &self.git(clone).args(["switch", "--detach"]),
                         operation,

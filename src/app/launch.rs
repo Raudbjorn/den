@@ -481,6 +481,17 @@ impl App {
         })
     }
 
+    pub(super) fn launch_rejected(&mut self, id: LaunchId, error: String) -> Vec<Effect> {
+        let Some(mut sheet) = self.current_sheet(id) else {
+            return vec![stale(id, "queue rejection")];
+        };
+        let refusal = Refusal::one(RefusalReason::InspectionFailed { error });
+        let log = refused_log(id, &sheet.item, &refusal);
+        sheet.state = SheetState::Refused(refusal);
+        self.overlay = Some(OverlayState::Launch(sheet));
+        vec![log]
+    }
+
     pub(super) fn launch_inspected(
         &mut self,
         id: LaunchId,
@@ -591,7 +602,8 @@ impl App {
 
     /// Keeps the fresher checks of `item`'s Jobs from a sheet's inspection.
     fn remember_checks(&mut self, item: &WorkItemId, checks: &[JobCheck]) {
-        self.job_checks.retain(|c| &c.job.work_item != item);
+        self.job_checks
+            .retain(|c| !crate::ordering::same_work_item(&c.job.work_item, item));
         self.job_checks.extend(checks.iter().cloned());
     }
 

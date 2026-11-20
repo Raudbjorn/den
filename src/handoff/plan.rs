@@ -225,6 +225,19 @@ pub fn plan(input: &PlanInput<'_>) -> Result<LaunchPlan, Refusal> {
         beside_live_job(facts.branch.clone(), MAX_FRESH_BRANCH_CHARS)
     };
 
+    // A new clone already has its default branch checked out.
+    let branch_name = match &facts.base {
+        BaseRef::PullHead { number }
+            if facts.target.default_branch.as_deref() == Some(branch_name.as_str())
+                && found.as_ref().is_some_and(|(clone, _)| {
+                    matches!(clone.source, CloneSource::ToClone { .. })
+                }) =>
+        {
+            names::pr_head_branch(*number, &branch_name)
+        }
+        _ => branch_name,
+    };
+
     let base_commit = found
         .as_ref()
         .and_then(|(clone, remote)| base_commit(&facts, view, clone, remote, &mut reasons));
@@ -626,6 +639,8 @@ fn recorded_job(
         .ok()?
         .iter()
         .rev()
-        .find(|job| &job.work_item == item && job.worktree == worktree)
+        .find(|job| {
+            crate::ordering::same_work_item(&job.work_item, item) && job.worktree == worktree
+        })
         .map(|job| (job.session.clone(), job.launched_at))
 }

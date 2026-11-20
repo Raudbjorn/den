@@ -137,6 +137,7 @@ impl App {
                 Vec::new()
             }
             Event::Key(key) => self.key(key),
+            Event::EffectRejected { effect, error } => self.effect_rejected(*effect, error),
             Event::Resized { cols, rows } => self.resized(TerminalSize { cols, rows }),
             Event::SurveyFinished { id, outcome, now } => {
                 self.now = Some(now);
@@ -150,6 +151,40 @@ impl App {
             Event::UpstreamsStored { outcome } => self.upstreams_stored(outcome),
         };
         (self.view(), effects)
+    }
+
+    fn effect_rejected(&mut self, effect: Effect, error: String) -> Vec<Effect> {
+        let operation = match effect {
+            Effect::InspectLaunch { id, .. }
+            | Effect::Launch { id, .. }
+            | Effect::Reopen { id, .. } => {
+                return self.launch_rejected(id, error);
+            }
+            Effect::Survey { id, .. } => {
+                if self.running == Some(id) {
+                    self.running = None;
+                    self.failure = Some(SurveyFailure::Interrupted {
+                        detail: error.clone(),
+                    });
+                }
+                "survey"
+            }
+            Effect::StoreUpstreams { .. } => {
+                self.upstream_problem = Some(format!(
+                    "Upstream choice not saved, so it lasts until den quits: {error}"
+                ));
+                "save Upstream choices"
+            }
+            Effect::CheckJobs => return self.jobs_checked(Err(error)),
+            Effect::LoadCache => "load the cache",
+            Effect::StoreCache { .. } => "save the cache",
+            Effect::Quit => "quit",
+            Effect::Log(_) => "log",
+        };
+        vec![Effect::log(
+            LogLevel::Error,
+            format!("could not queue {operation}: {error}"),
+        )]
     }
 
     /// The current ViewModel, without changing anything.

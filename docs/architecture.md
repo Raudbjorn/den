@@ -88,6 +88,15 @@ and Run reads record complete per-Repo entries even when the Owner list is
 partial. Cache format 4 rejects older snapshots and rebuilds them with a fresh
 survey; Job and Upstream state formats are unchanged.
 
+Worker queue rejection returns the original Effect to the App: pending launch
+sheets become refusals, surveys leave their pending state, and rejected
+Upstream saves show the unsaved-choice notice. The queue remains bounded and
+submission never blocks the UI. Recorded Job identities compare Owner/Repo
+names without case sensitivity while preserving branch-name case. Reopening
+can use an Upstream embedded in a fork's facts. Tracking worktree requests carry
+the remote and remote branch separately, so a suffixed local branch still
+tracks the original remote branch, including in single-branch clones.
+
 ## Where each ticket plugs in
 
 Launch verification refuses to reuse a PR or Branch's local branch unless its

@@ -204,7 +204,7 @@ pub fn free_worktree_name(
     free_name(wanted, |name| {
         let path = worktree_path(clone, name);
         jobs.iter()
-            .filter(|job| &job.work_item != item)
+            .filter(|job| !crate::ordering::same_work_item(&job.work_item, item))
             .filter(|job| {
                 job.worktree == path
                     || (fresh && job.main_clone.as_path() == clone && job.branch == name)
@@ -212,6 +212,18 @@ pub fn free_worktree_name(
             .map(|job| job.work_item.clone())
             .collect()
     })
+}
+
+/// The local branch for a cross-Repo PR head whose own name would clash in
+/// the Main Clone (its default branch, or a branch already there):
+/// `pr-<n>-<head>`, the head branch slugged (`pr-7-main`, `pr-12-fix-login`).
+pub fn pr_head_branch(number: u64, head: &str) -> String {
+    let slug = slug(head);
+    if slug.is_empty() {
+        format!("pr-{number}")
+    } else {
+        format!("pr-{number}-{slug}")
+    }
 }
 
 /// The Next Step as a lower-case slug: "Address review" → `address-review`.

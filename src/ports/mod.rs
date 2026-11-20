@@ -152,11 +152,11 @@ pub struct WorktreeAdd {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeStart {
-    /// Create `branch` at `start` (a remote-tracking ref), tracking it.
-    NewBranchTracking { start: String },
+    /// Create the local branch tracking this explicit remote and remote branch.
+    NewBranchTracking { remote: String, branch: String },
     /// Like NewBranchTracking, but a clone just created by this launch may
     /// already have this branch checked out; detach that clone and reuse it.
-    ClonedBranchTracking { start: String },
+    ClonedBranchTracking { remote: String, branch: String },
     /// Check out the existing local `branch`.
     ExistingBranch,
     /// Create `branch` at `start` tracking nothing: a new `<type>_<slug>`
