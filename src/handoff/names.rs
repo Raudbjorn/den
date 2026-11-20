@@ -163,21 +163,33 @@ pub fn suffixed(name: &str, n: u32) -> String {
     format!("{name}-{n}")
 }
 
+/// A name no other Work Item's Job has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreeName {
+    pub name: String,
+    /// The suffix added to the wanted name (`None`: it was free), so the
+    /// Job's other names can carry the same one.
+    pub suffix: Option<u32>,
+    /// The Work Items whose Jobs held the names passed over.
+    pub passed_over: Vec<WorkItemId>,
+}
+
 /// The first of `wanted`, `wanted-2`, `wanted-3`, … that `taken` doesn't
 /// claim, with the Work Items that claimed the ones passed over; `None` when
 /// every name up to [`MAX_NAME_SUFFIX`] is taken. `taken` says which other
 /// Work Items' Jobs hold a name (empty when it is free).
-pub fn free_name(
-    wanted: &str,
-    taken: impl Fn(&str) -> Vec<WorkItemId>,
-) -> Option<(String, Vec<WorkItemId>)> {
+pub fn free_name(wanted: &str, taken: impl Fn(&str) -> Vec<WorkItemId>) -> Option<FreeName> {
     let mut passed_over: Vec<WorkItemId> = Vec::new();
-    let candidates = std::iter::once(wanted.to_owned())
-        .chain((FIRST_NAME_SUFFIX..=MAX_NAME_SUFFIX).map(|n| suffixed(wanted, n)));
-    for candidate in candidates {
+    let candidates = std::iter::once((wanted.to_owned(), None))
+        .chain((FIRST_NAME_SUFFIX..=MAX_NAME_SUFFIX).map(|n| (suffixed(wanted, n), Some(n))));
+    for (candidate, suffix) in candidates {
         let holders = taken(&candidate);
         if holders.is_empty() {
-            return Some((candidate, passed_over));
+            return Some(FreeName {
+                name: candidate,
+                suffix,
+                passed_over,
+            });
         }
         for holder in holders {
             if !passed_over.contains(&holder) {
@@ -200,7 +212,7 @@ pub fn free_worktree_name(
     item: &WorkItemId,
     fresh: bool,
     jobs: &[JobRecord],
-) -> Option<(String, Vec<WorkItemId>)> {
+) -> Option<FreeName> {
     free_name(wanted, |name| {
         let path = worktree_path(clone, name);
         jobs.iter()

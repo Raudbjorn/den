@@ -216,7 +216,7 @@ pub fn plan(input: &PlanInput<'_>) -> Result<LaunchPlan, Refusal> {
     });
     let worktree_name = named
         .as_ref()
-        .map_or_else(|| wanted.clone(), |(name, _)| name.clone());
+        .map_or_else(|| wanted.clone(), |free| free.name.clone());
     let branch_name = if facts.fresh {
         worktree_name.clone()
     } else {
@@ -291,13 +291,22 @@ pub fn plan(input: &PlanInput<'_>) -> Result<LaunchPlan, Refusal> {
             branch: branch_name.clone(),
         },
     );
+    // One suffix rule for the Job's names: the session carries the suffix the
+    // worktree got, whether for a fresh start or a name another Job has.
     let session = beside_live_job(
         names::session_name(item, facts.step),
         names::MAX_SESSION_NAME_CHARS,
     );
+    let session = match named.as_ref().and_then(|free| free.suffix) {
+        Some(n) => names::suffixed_within(&session, n, names::MAX_SESSION_NAME_CHARS),
+        None => session,
+    };
     let renamed = named
-        .filter(|(name, _)| *name != wanted)
-        .map(|(_, taken_by)| Renamed { wanted, taken_by });
+        .filter(|free| free.suffix.is_some())
+        .map(|free| Renamed {
+            wanted,
+            taken_by: free.passed_over,
+        });
     let mut plan = LaunchPlan {
         work_item: decision.item.id.clone(),
         title: decision.item.title.clone(),

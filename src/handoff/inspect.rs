@@ -220,7 +220,7 @@ fn look_at_clone(
         request.fresh,
         records,
     )
-    .map_or_else(|| request.worktree_name.clone(), |(name, _)| name);
+    .map_or_else(|| request.worktree_name.clone(), |free| free.name);
     let branch = if request.fresh {
         &worktree_name
     } else {
