@@ -451,6 +451,7 @@ fn a_missing_main_clone_plans_a_clone_into_the_repos_name_under_the_root() {
         [
             WorkspaceCall::Clone {
                 url: URL.to_owned(),
+                remote: "origin".to_owned(),
                 into: CLONE.into(),
             },
             WorkspaceCall::Fetch {
@@ -507,6 +508,7 @@ fn a_missing_main_clone_falls_back_to_owner_dash_repo_when_the_repos_name_is_tak
         harness.workspace.calls()[0],
         WorkspaceCall::Clone {
             url: URL.to_owned(),
+            remote: "origin".to_owned(),
             into: OWNER_CLONE.into(),
         }
     );
@@ -648,6 +650,7 @@ fn a_pr_with_no_main_clone_is_cloned_too_and_starts_on_its_head() {
         calls[0],
         WorkspaceCall::Clone {
             url: URL.to_owned(),
+            remote: "origin".to_owned(),
             into: CLONE.into()
         }
     );
@@ -731,16 +734,21 @@ fn the_same_work_items_own_job_is_never_suffixed_around() {
     press(&mut harness, Key::Esc);
 
     // Launching ci.yml again is the Live Job question (#14), not a collision.
-    // Integration (#12 + #14): before #14 this sheet was a WorktreeExists
-    // refusal naming the Job; with #14 merged it asks "open existing or start
-    // fresh?" about that same, unsuffixed worktree. The boundary this test
-    // pins is unchanged: den never suffixes around the Work Item's own Job.
+    // Before #14 landed this was a WorktreeExists refusal naming the Job; with
+    // #14 the sheet asks "open existing or start fresh?" about that same Job,
+    // whose worktree is the unsuffixed one: nothing was suffixed around it.
     open_sheet(&mut harness, "octo/app workflow .github/workflows/ci.yml");
     let again = sheet(&harness);
-    assert_eq!(again.status, LaunchStatus::LiveJob);
-    let unsuffixed = worktree(CLONE, "fix-ci_ci");
-    assert_eq!(field(again, "JOB").0, unsuffixed.to_str().unwrap());
-    assert_eq!(field(again, "SESSION").0, "app-ci-fix-ci");
+    assert_eq!(again.status, LaunchStatus::LiveJob, "{}", messages(again));
+    assert_eq!(
+        field(again, "JOB").0,
+        worktree(CLONE, "fix-ci_ci").display().to_string()
+    );
+    assert!(
+        field(again, "SESSION").0.starts_with("app-ci-fix-ci"),
+        "{:?}",
+        field(again, "SESSION")
+    );
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! source"). den never estimates how many items it could not see; it says which
 //! source was incomplete and why.
 
-use super::ids::{RepoId, WorkItemId, WorkItemKind};
+use super::ids::{RepoId, WorkItemId, WorkItemKind, same_login};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -12,13 +12,15 @@ pub enum SourceKind {
     /// The Owner's list of Repos (with fork / archived / default branch).
     Repos,
     PullRequests,
+    /// Checks, reviews and threads of PRs already enumerated by PullRequests.
+    PullRequestDetails,
     Issues,
     Branches,
     Runs,
 }
 
 impl SourceKind {
-    /// The kinds that yield Work Items: everything but the Repo list itself.
+    /// The lists that yield Work Items, excluding Repo metadata and PR details.
     pub const WORK_ITEMS: [Self; 4] =
         [Self::PullRequests, Self::Issues, Self::Branches, Self::Runs];
 
@@ -35,6 +37,7 @@ impl SourceKind {
         match self {
             Self::Repos => "Repos",
             Self::PullRequests => "Pull Requests",
+            Self::PullRequestDetails => "Pull Request details",
             Self::Issues => "Issues",
             Self::Branches => "Branches",
             Self::Runs => "Runs",
@@ -55,6 +58,20 @@ pub enum Source {
 }
 
 impl Source {
+    /// The same source on GitHub, whatever the casing of its Owner and Repo.
+    pub fn same(&self, other: &Source) -> bool {
+        match (self, other) {
+            (Self::Viewer, Self::Viewer) => true,
+            (Self::Owner { owner, kind }, Self::Owner { owner: o, kind: k }) => {
+                kind == k && same_login(owner, o)
+            }
+            (Self::Repo { repo, kind }, Self::Repo { repo: r, kind: k }) => {
+                kind == k && repo.same(r)
+            }
+            _ => false,
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::Viewer => "viewer and teams".to_owned(),
@@ -301,15 +318,20 @@ impl Coverage {
 
     /// The sources whose completeness bears on one Work Item: the viewer (for
     /// Waiting On), its kind across its Owner, and its kind for its own Repo.
+    /// Matched case-insensitively, as GitHub names are: a fact kept from an
+    /// earlier survey may spell its Owner as the config did then.
     pub fn applicable_to(&self, item: &WorkItemId) -> Vec<CoverageEntry> {
         let repo = item.repo();
         let kind = SourceKind::for_work_item(item.kind());
+        let relevant = |k: SourceKind| {
+            k == kind || (kind == SourceKind::PullRequests && k == SourceKind::PullRequestDetails)
+        };
         self.entries
             .iter()
             .filter(|e| match &e.source {
                 Source::Viewer => true,
-                Source::Owner { owner, kind: k } => *k == kind && owner == &repo.owner,
-                Source::Repo { repo: r, kind: k } => *k == kind && r == repo,
+                Source::Owner { owner, kind: k } => relevant(*k) && same_login(owner, &repo.owner),
+                Source::Repo { repo: r, kind: k } => relevant(*k) && r.same(repo),
             })
             .cloned()
             .collect()

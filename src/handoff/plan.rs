@@ -10,6 +10,7 @@ use super::{
     cloning, command,
     inspect::CloneSearch,
     kinds::{self, Facts},
+    live::MAX_FRESH_BRANCH_CHARS,
     names,
     prompts::{PromptFields, Prompts, PromptsError},
     worktree_path,
@@ -127,7 +128,7 @@ fn facts(
             base,
             base_commit: Some(pr.head_commit.clone()),
             branch: pr.head_ref.clone(),
-            new_branch: false,
+            fresh: false,
         }),
         _ => Err(Refusal { reasons }),
     }
@@ -163,7 +164,7 @@ pub fn inspect_request(
             .flatten(),
         branch: facts.branch,
         item: decision.item.id.clone(),
-        new_branch: facts.new_branch,
+        fresh: facts.fresh,
         clash_branch,
     })
 }
@@ -197,20 +198,20 @@ pub fn plan(input: &PlanInput<'_>) -> Result<LaunchPlan, Refusal> {
         .map_err(|why| reasons.extend(why))
         .ok();
 
-    // Start fresh beside a Live Job (#14): the worktree name, the local branch
-    // and the session get the suffix, by the same rule as below.
-    let fresh = |name: String, max_chars: usize| match input.fresh {
-        Some(n) => names::suffixed(&name, n, max_chars),
+    // Starting fresh beside a Live Job (#14) suffixes the worktree name, the
+    // local branch and the session, before any other collision is considered.
+    let beside_live_job = |name: String, max_chars: usize| match input.fresh {
+        Some(n) => names::suffixed_within(&name, n, max_chars),
         None => name,
     };
-    // The worktree name: suffixed when other Work Items' Jobs have it (#12).
-    let wanted = fresh(
+    // The worktree name: suffixed (again) when other Work Items' Jobs have it.
+    let wanted = beside_live_job(
         names::worktree_name(&facts.branch),
         names::MAX_WORKTREE_NAME_CHARS,
     );
     let records = view.jobs.as_ref().map_or(&[][..], Vec::as_slice);
     let named = found.as_ref().and_then(|(clone, _)| {
-        let free = names::free_worktree_name(&wanted, &clone.path, item, facts.new_branch, records);
+        let free = names::free_worktree_name(&wanted, &clone.path, item, facts.fresh, records);
         if free.is_none() {
             reasons.push(RefusalReason::NoFreeWorktreeName {
                 wanted: wanted.clone(),
@@ -224,10 +225,12 @@ pub fn plan(input: &PlanInput<'_>) -> Result<LaunchPlan, Refusal> {
     // A new `<type>_<slug>` branch is named like its worktree. Otherwise a
     // fresh start's local branch is new, beside the Live Job's, and still
     // tracks the same branch on the target's remote.
-    let branch_name = if facts.new_branch {
+    let branch_name = if facts.fresh {
         worktree_name.clone()
     } else {
-        fresh(facts.branch.clone(), names::MAX_BRANCH_NAME_CHARS)
+        // Beside a Live Job the local branch is new and tracks the same branch
+        // on the target's remote.
+        beside_live_job(facts.branch.clone(), MAX_FRESH_BRANCH_CHARS)
     };
 
     // A cross-Repo PR head named like the Main Clone's default branch or a
@@ -236,7 +239,7 @@ pub fn plan(input: &PlanInput<'_>) -> Result<LaunchPlan, Refusal> {
         .as_ref()
         .and_then(|(clone, _)| view.chosen.as_ref().filter(|c| c.path == clone.path));
     let clashing = clash_branch(&facts)
-        .map(|name| fresh(name, names::MAX_BRANCH_NAME_CHARS))
+        .map(|name| beside_live_job(name, MAX_FRESH_BRANCH_CHARS))
         .filter(|_| {
             let is_default = facts.target.default_branch.as_deref() == Some(branch_name.as_str());
             let is_there = chosen.is_some_and(|c| matches!(c.local_branch, Ok(Some(_))));
@@ -255,7 +258,8 @@ pub fn plan(input: &PlanInput<'_>) -> Result<LaunchPlan, Refusal> {
     let mut writable = Writability::Unknown("not inspected".to_owned());
     match &found {
         Some((clone, remote)) if matches!(clone.source, CloneSource::ToClone { .. }) => {
-            // A fresh clone has no worktrees and no local branches yet.
+            // Execution reuses the branch if cloning creates it, detaching
+            // only the Main Clone created by this launch before worktree add.
             writable = clone.writable.clone();
             branch_start = Some(new_branch_start(&facts, remote));
         }
@@ -317,24 +321,18 @@ pub fn plan(input: &PlanInput<'_>) -> Result<LaunchPlan, Refusal> {
             number: facts.number,
             url: decision.item.url.clone(),
             title: decision.item.title.clone(),
-            // The branch the Work Item is about (a PR's head, a Branch), or
-            // the new branch.
-            branch: if facts.new_branch {
-                branch_name.clone()
-            } else {
-                facts.branch.clone()
-            },
+            branch: branch_name.clone(),
         },
     );
     let prompt = with_push_line(prompt, &facts, &branch_name, &remote);
     // One suffix rule for the Job's names: the session carries the suffix the
     // worktree got, whether for a fresh start or a name another Job has.
-    let session = fresh(
+    let session = beside_live_job(
         names::session_name(item, facts.step),
         names::MAX_SESSION_NAME_CHARS,
     );
     let session = match named.as_ref().and_then(|free| free.suffix) {
-        Some(n) => names::suffixed(&session, n, names::MAX_SESSION_NAME_CHARS),
+        Some(n) => names::suffixed_within(&session, n, names::MAX_SESSION_NAME_CHARS),
         None => session,
     };
     let renamed = named
@@ -389,8 +387,12 @@ fn clash_branch(facts: &Facts) -> Option<String> {
 /// cross-Repo PR head lives in another Repo, which the target's remote is not.
 fn with_push_line(prompt: String, facts: &Facts, local: &str, remote: &Remote) -> String {
     match &facts.base {
-        BaseRef::HeadBranch(branch) if !facts.new_branch && local != branch => {
-            format!("{prompt} {PUSH_LINE_PREFIX} {} HEAD:{branch}", remote.name)
+        BaseRef::HeadBranch(branch) if !facts.fresh && local != branch => {
+            format!(
+                "{prompt} {PUSH_LINE_PREFIX} {} {}",
+                command::shell_quote(&remote.name),
+                command::shell_quote(&format!("HEAD:{branch}")),
+            )
         }
         _ => prompt,
     }
@@ -433,12 +435,12 @@ fn base_commit(
     None
 }
 
-/// A local branch the Job creates: a new `<type>_<slug>` branch tracking
+/// A local branch the Job creates: a fresh `<type>_<slug>` branch tracking
 /// nothing, the target's branch tracked under its remote, or a cross-Repo PR
 /// head (a PR ref) tracking nothing.
 fn new_branch_start(facts: &Facts, remote: &Remote) -> BranchStart {
     match facts.base.branch() {
-        _ if facts.new_branch => BranchStart::Fresh,
+        _ if facts.fresh => BranchStart::Fresh,
         Some(branch) => BranchStart::New {
             tracking: format!("{}/{branch}", remote.name),
         },
@@ -453,7 +455,7 @@ struct Checked<'a> {
     view: &'a WorkspaceView,
     clone: &'a MainClone,
     remote: &'a Remote,
-    /// The Job's local branch name (suffixed for a new branch or a fresh start).
+    /// The Job's local branch name (suffixed for a fresh branch).
     branch: &'a str,
     worktree: PathBuf,
     /// `None` when it couldn't be established (already a reason).
