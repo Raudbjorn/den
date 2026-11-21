@@ -49,7 +49,12 @@
 //! The release-state rule also covers an issue with no members at all: an
 //! issue already in its release state is never offered Implement.
 //!
-//! 3. Then, with no members and every attachment read, the assignment decides:
+//! 3. Then, with no members and every attachment read, an issue in one of the
+//!    workflow's parked states (#74, spec 0004) rests: no Next Step, Waiting
+//!    On nobody, "parked in <state>". Coming after the group rules, it never
+//!    keeps a group from Land or Mark for release.
+//!
+//! 4. Otherwise the assignment decides:
 //!
 //! - assigned → **Implement** (#32), Waiting On the Linear assignee: me when
 //!   that is the Linear viewer of the issue's workspace (by Linear user ID,
@@ -162,6 +167,20 @@ fn decide(ctx: &Context<'_>, issue: &LinearIssue, pull_requests: &[Decision]) ->
                 attribution,
                 Explanation {
                     no_step_reason: Some(reason),
+                    other_conditions,
+                    unknowns,
+                    ..Explanation::default()
+                },
+            )
+        }
+        Group::Ungrouped if ctx.policy(&issue.owner).is_parked_state(&issue.state.name) => {
+            Decision::new(
+                ctx,
+                item,
+                None,
+                Attribution::nobody("parked, so nobody owes a Next Step"),
+                Explanation {
+                    no_step_reason: Some(format!("parked in {}", issue.state.name)),
                     other_conditions,
                     unknowns,
                     ..Explanation::default()

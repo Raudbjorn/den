@@ -370,6 +370,52 @@ fn a_start_team_linear_lacks_fails_team_states_naming_it() {
     );
 }
 
+/// Acceptance (#74): a parked state Linear doesn't have fails the team-states
+/// source and names it, like the other state names. A parked state Linear
+/// has passes.
+#[test]
+fn a_parked_state_a_start_team_lacks_fails_team_states_naming_it() {
+    let (survey, _) = run_survey(
+        LinearWorkflow {
+            parked_states: vec!["Todo".to_owned(), "Paused".to_owned()],
+            ..start_workflow()
+        },
+        script(all_teams, two_starts),
+    );
+    let error = failure(&survey, LinearSourceKind::TeamStates);
+    assert!(
+        error.contains("parked_states \"Paused\" is not a state of start team TEAM"),
+        "{error}"
+    );
+    assert!(!error.contains("\"Todo\""), "Todo is TEAM's: {error}");
+}
+
+/// Parked states alone are names to check: den reads the team states for
+/// them, and without start teams each must be some team's.
+#[test]
+fn parked_states_alone_are_checked_against_every_team() {
+    let workflow = LinearWorkflow {
+        start_teams: Vec::new(),
+        in_progress_state: None,
+        release_state: None,
+        parked_states: vec!["Paused".to_owned()],
+        ..start_workflow()
+    };
+    assert!(
+        workflow
+            .linear_sources()
+            .contains(&LinearSourceKind::TeamStates),
+        "{:?}",
+        workflow.linear_sources()
+    );
+    let (survey, _) = run_survey(workflow, script(all_teams, two_starts));
+    let error = failure(&survey, LinearSourceKind::TeamStates);
+    assert!(
+        error.contains("parked_states \"Paused\" is not a state of any team"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_state_name_a_start_team_lacks_fails_team_states_naming_it() {
     let (survey, _) = run_survey(

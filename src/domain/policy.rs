@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 /// One Owner's Linear Workflow policy. Its [`Default`] is the **empty** policy,
 /// the one every Owner without a Linear Workflow gets, and it must stay a
 /// policy that changes no Decision: it offers no Start, has no review rules,
-/// holds no Repo and names no release state.
+/// holds no Repo, names no release state and parks no state.
 ///
 /// Fields arrive with the tickets that use them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -43,6 +43,11 @@ pub struct LinearWorkflowPolicy {
     /// (#40); every other member lands after them. Empty in the empty
     /// policy, where no Linear Issue (and so no Land) exists.
     pub landing_order: Vec<RepoId>,
+    /// The Linear states in which an issue rests (#74, spec 0004): with no
+    /// Landing Group deciding, it gets no Implement or Start, and is Waiting
+    /// On nobody. Compared with the issue's state name, ignoring case, as
+    /// the release state is. Empty in the empty policy.
+    pub parked_states: Vec<String>,
 }
 
 impl LinearWorkflowPolicy {
@@ -73,6 +78,13 @@ impl LinearWorkflowPolicy {
         self.release_state
             .as_deref()
             .is_some_and(|release| release.eq_ignore_ascii_case(state_name))
+    }
+
+    /// Whether `state_name` is one of this workflow's parked states.
+    pub fn is_parked_state(&self, state_name: &str) -> bool {
+        self.parked_states
+            .iter()
+            .any(|parked| parked.eq_ignore_ascii_case(state_name))
     }
 }
 
@@ -202,6 +214,7 @@ static EMPTY_POLICY: LinearWorkflowPolicy = LinearWorkflowPolicy {
     held_repos: Vec::new(),
     release_state: None,
     landing_order: Vec::new(),
+    parked_states: Vec::new(),
 };
 
 impl Policies {
