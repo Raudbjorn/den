@@ -254,10 +254,10 @@ fn team_1_id() -> WorkItemId {
     }
 }
 
-/// The prompt for app #2 then api #1, with web #3 held.
+/// The prompt includes one resolution comment per landed member; held web #3 gets none.
 fn land_prompt(head_1: &str) -> String {
     format!(
-        "Land the Landing Group of Linear Issue https://linear.app/acme/issue/team-1. Merge exactly these Pull Requests, one at a time and in this order, each pinned to its approved head commit (gh pr merge --match-head-commit <commit>): 1. https://github.com/acme/app/pull/2 at {HEAD_2}; 2. https://github.com/acme/api/pull/1 at {head_1}. Before merging the next one, wait until GitHub shows the previous one as merged: queued in a merge queue or set to auto-merge is not merged. Stop at the first failure or anything unexpected, such as a head that moved, a failing check or a state you didn't expect, and merge nothing more. Never merge a Pull Request in a Held Repo: https://github.com/acme/web/pull/3. Never undo or revert a merge, and never change any other Pull Request. When you stop or finish, report each Pull Request above as merged, queued, failed (with the error) or not attempted."
+        "Land the Landing Group of Linear Issue https://linear.app/acme/issue/team-1. Merge exactly these Pull Requests, one at a time and in this order, each pinned to its approved head commit (gh pr merge --match-head-commit <commit>): 1. https://github.com/acme/app/pull/2 at {HEAD_2}; 2. https://github.com/acme/api/pull/1 at {head_1}. Before merging the next one, wait until GitHub shows the previous one as merged: queued in a merge queue or set to auto-merge is not merged. Stop at the first failure or anything unexpected, such as a head that moved, a failing check or a state you didn't expect, and merge nothing more. Never merge a Pull Request in a Held Repo: https://github.com/acme/web/pull/3. Never undo or revert a merge, and never change any other Pull Request. When you stop or finish, report each Pull Request above as merged, queued, failed (with the error) or not attempted. For each member, immediately before gh pr merge, post that member's Markdown block below verbatim as a comment on that Pull Request using gh pr comment --body-file. A block starts at its heading and ends before the next heading or END RESOLUTIONS. If posting fails or its outcome is uncertain, stop without merging that member or any later member; do not blindly retry. Resolution comments in landing order:\n\nBEGIN RESOLUTIONS\n## Review resolutions for acme/app#2\n\nNo Review Points were observed.\n\n## Review resolutions for acme/api#1\n\nNo Review Points were observed.\nEND RESOLUTIONS"
     )
 }
 
@@ -809,7 +809,88 @@ fn members_is_a_land_placeholder_that_land_must_use() {
             .contains("the land-only placeholder {members}"),
         "{error}"
     );
-    let land =
-        prompts::parse(path, "land = \"/land {url} {members}{held}\"\n").expect("a land template");
+    let land = prompts::parse(
+        path,
+        "land = \"/land {url} {members}{held} {resolutions}\"\n",
+    )
+    .expect("a land template");
     assert!(land.unusable(NextStep::Land).is_none());
+}
+
+#[test]
+fn resolution_comments_follow_landing_order_and_exclude_held_members() {
+    let mut harness = started();
+    let reviewed = "2026-11-10T10:00:00Z";
+    let answered = "2026-11-11T10:00:00Z";
+    queue_round(
+        &harness,
+        vec![
+            ready("acme/api", 1, HEAD_1)
+                .review_body(100, "alice", ReviewVerdict::Commented, reviewed, true)
+                .comment(
+                    1,
+                    ME,
+                    answered,
+                    "<!-- den:point 100.1 fixed abc1234 -->\nFixed the API",
+                ),
+            ready("acme/app", 2, HEAD_2)
+                .review_body(200, "bob", ReviewVerdict::Commented, reviewed, true)
+                .comment(
+                    2,
+                    ME,
+                    answered,
+                    "<!-- den:point 200.1 declined -->\nKept the UI",
+                ),
+            ready("acme/web", 3, HEAD_1)
+                .review_body(300, "carol", ReviewVerdict::Commented, reviewed, true)
+                .comment(
+                    3,
+                    ME,
+                    answered,
+                    "<!-- den:point 300.1 answered -->\nHELD-MEMBER-SUMMARY",
+                ),
+        ],
+        &ALL,
+    );
+    press(&mut harness, Key::Char('r'));
+    let ready = open_sheet(&mut harness, "TEAM-1");
+    assert_eq!(ready.status, LaunchStatus::Ready, "{}", messages(&ready));
+    let prompt = ready.prompt.unwrap().text;
+    let blocks: Vec<_> = prompt.split("## Review resolutions for ").skip(1).collect();
+    assert_eq!(blocks.len(), 2, "{prompt}");
+    assert!(blocks[0].starts_with("acme/app#2\n\n"));
+    assert!(blocks[0].contains("by bob: declined; Kept the UI"));
+    assert!(blocks[1].starts_with("acme/api#1\n\n"));
+    assert!(blocks[1].contains("by alice: fixed; commit abc1234; Fixed the API"));
+    assert!(!prompt.contains("HELD-MEMBER-SUMMARY"));
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.launcher.windows()[0].prompt, prompt);
+}
+
+#[test]
+fn changed_resolutions_require_confirmation_again_even_when_heads_are_unchanged() {
+    let mut harness = started();
+    select(&mut harness, "TEAM-1");
+    let survey = harness.key(Key::Char('r'));
+    queue_round(
+        &harness,
+        vec![
+            ready("acme/api", 1, HEAD_1).thread("NEW_THREAD", "alice", true),
+            ready("acme/app", 2, HEAD_2),
+            pr("acme/web", 3).author(ME).conflicting(),
+        ],
+        &ALL,
+    );
+    open_sheet(&mut harness, "TEAM-1");
+    for effect in &survey {
+        harness.perform(effect);
+    }
+    press(&mut harness, Key::Enter);
+    assert!(harness.launcher.windows().is_empty());
+    let asked = sheet(&harness);
+    assert_eq!(asked.status, LaunchStatus::Ready, "{}", messages(asked));
+    assert!(asked.prompt.as_ref().unwrap().text.contains("NEW\\_THREAD"));
+    assert!(messages(asked).contains("prompt"), "{}", messages(asked));
+    press(&mut harness, Key::Enter);
+    assert_eq!(harness.launcher.windows().len(), 1);
 }

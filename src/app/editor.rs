@@ -1,4 +1,4 @@
-//! The launch sheet's prompt field: one line of text edited in place, with a
+//! The launch sheet's prompt field: text edited in place, with a
 //! cursor (a character index). The sheet wraps it over several rows.
 
 use super::Key;
@@ -24,8 +24,8 @@ impl PromptEditor {
     pub fn new(text: &str) -> Self {
         let chars: Vec<char> = text
             .chars()
-            // One line: line breaks in a template become spaces.
-            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            // Preserve Markdown line breaks from rendered resolution comments.
+            .filter(|c| *c != '\r')
             .take(MAX_PROMPT_CHARS)
             .collect();
         let cursor = chars.len();

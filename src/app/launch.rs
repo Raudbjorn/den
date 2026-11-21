@@ -1124,6 +1124,7 @@ impl App {
             slack_channel,
             linear_repo: sheet.linear.as_ref().and_then(LinearLaunch::repo),
             policy: self.policies.for_owner(sheet.item.owner()),
+            legacy_marker_prefixes: self.policies.legacy_marker_prefixes(),
             removed_env: &self.removed_env,
         })?;
         Ok(match &sheet.accepted_head {

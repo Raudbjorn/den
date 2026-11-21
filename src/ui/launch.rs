@@ -270,6 +270,10 @@ fn input_lines(
     let mut row = String::new();
     let mut cursor_row = 0;
     for (i, character) in chars.iter().enumerate() {
+        if character == "\n" {
+            rows.push(std::mem::take(&mut row));
+            continue;
+        }
         let previous_len = row.len();
         row.push_str(character);
         if previous_len > 0 && row.width() > width.max(1) {
@@ -351,6 +355,26 @@ fn tone(tone: Tone, glyphs: glyphs::Glyphs) -> (Option<&'static str>, LineStyle)
 mod tests {
     use super::*;
     use raudbjorn_tui::profile::GlyphProfile;
+
+    #[test]
+    fn multiline_prompt_preserves_blank_lines_and_scrolls_to_the_cursor() {
+        let glyphs = glyphs::for_profile(GlyphProfile::Ascii);
+        let mut prompt = PromptField {
+            text: "first\n\nlast".into(),
+            cursor: 11,
+            editing: false,
+        };
+        let shown = input_lines("PROMPT", &prompt, 80, 2, glyphs);
+        assert_eq!(
+            shown.iter().map(|line| line.1.as_str()).collect::<Vec<_>>(),
+            ["first", "", "last"]
+        );
+        prompt.editing = true;
+        let shown = input_lines("PROMPT", &prompt, 80, 2, glyphs);
+        assert_eq!(shown.len(), 2);
+        assert!(shown[0].1.is_empty());
+        assert_eq!(shown[1].1, format!("last{}", glyphs.cursor));
+    }
 
     /// #38: each Linear write is one teal line (the Next Step's style),
     /// labelled LINEAR, directly above the Job's command, however long it is.

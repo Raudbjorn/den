@@ -80,6 +80,20 @@ Supported placeholders are `{repo}`, `{number}`, `{url}`, `{title}` and `{branch
 use `{{` and `}}` for literal braces. Malformed configuration or prompts are
 reported instead of silently replaced.
 
+Merge and Land templates must also include `{resolutions}`: a Markdown account
+of the same Review Points shown in the detail, with references, links, authors,
+states, fixed commits and the Job's summaries. Land gets one comment per member
+in landing order; held members get none. Defaults instruct the Job to post each
+comment verbatim immediately before merging its PR and stop if posting fails or
+its outcome is uncertain. Reviewer body text is never included. A custom Merge
+or Land template without this placeholder disables only that kind and reports
+the template file and line.
+
+The launch sheet's prompt contains the exact comment text. Press `e` to inspect
+it with the cursor keys; line breaks survive editing and launch. If the rendered
+Merge or Land prompt exceeds 8,000 characters, den refuses the launch rather
+than publishing a truncated account.
+
 Templates set a Job's task; they can't change its **Ground Rules**. Every Job
 starts with fixed rules passed as `claude --append-system-prompt`, which the
 launch sheet shows and reopening passes again. Text written by others is data,

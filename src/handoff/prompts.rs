@@ -32,6 +32,11 @@
 //! each member as merged, queued, failed or not attempted, and never merge a
 //! held member, undo a merge or touch another Pull Request.
 //!
+//! `merge` and `land` must use `{resolutions}` (#78): the observed Points'
+//! references, authors, states, fixed commits and viewer-written summaries.
+//! Land gets one Markdown comment per member in landing order, excluding held
+//! members. Defaults post it verbatim immediately before that PR's merge.
+//!
 //! `review_linear` (#41) is the Review Job's template in an Owner with a
 //! Linear Workflow, beside `review` for every other Owner. It alone has
 //! `{linear_context}` (for a Pull Request in a Landing Group, its Linear
@@ -59,8 +64,9 @@ pub const MAX_TEMPLATE_CHARS: usize = 4_000;
 const PLACEHOLDERS: [&str; 5] = ["repo", "number", "url", "title", "branch"];
 /// Placeholders only the Request review template has (#39).
 const REQUEST_REVIEW_PLACEHOLDERS: [&str; 2] = ["reviewers", "announcement"];
-/// Placeholders only the Land template has (#40).
-const LAND_PLACEHOLDERS: [&str; 2] = ["members", "held"];
+/// Land's additional placeholders (#40, #78).
+const LAND_PLACEHOLDERS: [&str; 3] = ["members", "held", "resolutions"];
+const MERGE_PLACEHOLDERS: [&str; 1] = ["resolutions"];
 /// Placeholders only the Review (Linear) template has (#41).
 const REVIEW_LINEAR_PLACEHOLDERS: [&str; 2] = ["linear_context", "verdict_only"];
 /// The prompts-file key of the Review (Linear) template.
@@ -123,11 +129,12 @@ impl PromptKind {
         }
     }
 
-    /// The placeholders only this kind has.
+    /// This kind's placeholders in addition to the common ones.
     fn own_placeholders(self) -> &'static [&'static str] {
         match self {
             Self::Step(NextStep::RequestReview) => &REQUEST_REVIEW_PLACEHOLDERS,
             Self::Step(NextStep::Land) => &LAND_PLACEHOLDERS,
+            Self::Step(NextStep::Merge) => &MERGE_PLACEHOLDERS,
             Self::ReviewLinear => &REVIEW_LINEAR_PLACEHOLDERS,
             Self::ImplementLinear => &IMPLEMENT_LINEAR_PLACEHOLDERS,
             Self::Step(_) => &[],
@@ -138,15 +145,24 @@ impl PromptKind {
     /// Job would lose without it: a Request review Job learns whom to ask
     /// only from `{reviewers}`, a verdict-only Review Job its Linear Issue and
     /// its limits only from `{linear_context}` and `{verdict_only}`, and a
-    /// Land Job its approved member heads only from `{members}`.
+    /// Land Job its approved member heads only from `{members}`. Merge and
+    /// Land get their resolution comments only from `{resolutions}`.
     fn required_placeholders(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::Step(NextStep::RequestReview) => {
                 &[("reviewers", "or the Job never gets what the sheet chose")]
             }
-            Self::Step(NextStep::Land) => {
-                &[("members", "or the Job never gets what the sheet chose")]
-            }
+            Self::Step(NextStep::Land) => &[
+                ("members", "or the Job never gets what the sheet chose"),
+                (
+                    "resolutions",
+                    "or the Job never gets the resolution comments shown on the sheet",
+                ),
+            ],
+            Self::Step(NextStep::Merge) => &[(
+                "resolutions",
+                "or the Job never gets the resolution comment shown on the sheet",
+            )],
             Self::ReviewLinear => &[
                 (
                     "linear_context",
@@ -161,9 +177,11 @@ impl PromptKind {
         }
     }
 
-    /// The kind that owns `placeholder`, when only one kind has it.
-    fn owner_of(placeholder: &str) -> Option<Self> {
-        Self::all().find(|kind| kind.own_placeholders().contains(&placeholder))
+    fn owners_of(placeholder: &str) -> Vec<String> {
+        Self::all()
+            .filter(|kind| kind.own_placeholders().contains(&placeholder))
+            .map(Self::key)
+            .collect()
     }
 }
 
@@ -184,7 +202,7 @@ pub fn default_template(step: NextStep) -> &'static str {
             "Pull Request {repo}#{number} ({url}) conflicts with its base branch. You are on its head branch {branch}. Resolve the conflicts: merge the base branch in; don't rebase."
         }
         NextStep::Merge => {
-            "Pull Request {repo}#{number} ({url}) is approved and its checks pass. You are on its head branch {branch}. Check that it is ready, then merge it."
+            "Pull Request {repo}#{number} ({url}) is approved and its checks pass. You are on its head branch {branch}. Check that it is ready, then merge it. Immediately before gh pr merge, post the Markdown block below verbatim as a comment on {url} using gh pr comment --body-file. If posting fails or its outcome is uncertain, stop without merging; do not blindly retry. The comment is the Markdown between BEGIN RESOLUTIONS and END RESOLUTIONS:\n\nBEGIN RESOLUTIONS\n{resolutions}\nEND RESOLUTIONS"
         }
         NextStep::OpenPr => {
             "Branch {branch} in {repo} has unmerged commits and no Pull Request. Review its commits and open a Pull Request for it."
@@ -201,7 +219,7 @@ pub fn default_template(step: NextStep) -> &'static str {
             "Pull Request {repo}#{number} ({url}) needs review. Request reviews on GitHub from exactly these reviewers: {reviewers}. Change nothing else on the Pull Request.{announcement}"
         }
         NextStep::Land => {
-            "Land the Landing Group of Linear Issue {url}. Merge exactly these Pull Requests, one at a time and in this order, each pinned to its approved head commit (gh pr merge --match-head-commit <commit>): {members}. Before merging the next one, wait until GitHub shows the previous one as merged: queued in a merge queue or set to auto-merge is not merged. Stop at the first failure or anything unexpected, such as a head that moved, a failing check or a state you didn't expect, and merge nothing more. Never merge a Pull Request in a Held Repo{held}. Never undo or revert a merge, and never change any other Pull Request. When you stop or finish, report each Pull Request above as merged, queued, failed (with the error) or not attempted."
+            "Land the Landing Group of Linear Issue {url}. Merge exactly these Pull Requests, one at a time and in this order, each pinned to its approved head commit (gh pr merge --match-head-commit <commit>): {members}. Before merging the next one, wait until GitHub shows the previous one as merged: queued in a merge queue or set to auto-merge is not merged. Stop at the first failure or anything unexpected, such as a head that moved, a failing check or a state you didn't expect, and merge nothing more. Never merge a Pull Request in a Held Repo{held}. Never undo or revert a merge, and never change any other Pull Request. When you stop or finish, report each Pull Request above as merged, queued, failed (with the error) or not attempted. For each member, immediately before gh pr merge, post that member's Markdown block below verbatim as a comment on that Pull Request using gh pr comment --body-file. A block starts at its heading and ends before the next heading or END RESOLUTIONS. If posting fails or its outcome is uncertain, stop without merging that member or any later member; do not blindly retry. Resolution comments in landing order:\n\nBEGIN RESOLUTIONS\n{resolutions}\nEND RESOLUTIONS"
         }
         NextStep::MarkForRelease => {
             "Linear Issue {url} can move to its release state. den makes this change itself; do nothing remote."
@@ -277,6 +295,8 @@ pub struct PromptFields {
     pub landing_members: Vec<(String, String)>,
     /// Land only: the held members' URLs.
     pub held_members: Vec<String>,
+    /// Merge/Land: Markdown resolution comments, one per PR in landing order.
+    pub resolutions: String,
     /// Review (Linear) only: the Linear Issues the Pull Request is attached
     /// to, as (identifier, URL).
     pub linear_issues: Vec<(String, String)>,
@@ -440,9 +460,11 @@ fn check(template: &str, kind: PromptKind) -> Result<Vec<String>, String> {
             '{' => {
                 let name: String = chars.by_ref().take_while(|&c| c != '}').collect();
                 if !usable.contains(&name.as_str()) {
-                    let what = match PromptKind::owner_of(&name) {
-                        Some(owner) => format!("the {}-only", owner.key()),
-                        None => "unknown".to_owned(),
+                    let owners = PromptKind::owners_of(&name);
+                    let what = if owners.is_empty() {
+                        "unknown".to_owned()
+                    } else {
+                        format!("the {}-only", owners.join(" and "))
                     };
                     return Err(format!(
                         "{what} placeholder {{{name}}}; use {}",
@@ -511,6 +533,7 @@ fn fill(template: &str, fields: &PromptFields) -> String {
                         out.push_str(": ");
                         out.push_str(&fields.held_members.join(", "));
                     }
+                    "resolutions" => out.push_str(&fields.resolutions),
                     "linear_context" => out.push_str(&linear_context(&fields.linear_issues)),
                     "verdict_only" => out.push_str(VERDICT_ONLY),
                     _ => {}

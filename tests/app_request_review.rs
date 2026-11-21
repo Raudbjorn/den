@@ -792,8 +792,9 @@ fn a_request_review_that_becomes_merge_while_the_sheet_is_open_is_shown_again_no
     );
     assert_eq!(field(&asked, "PERMISSIONS"), None);
     assert_eq!(asked.reviewers, None);
+    // A newly shown Merge still publishes an explicit comment when it has no Points.
     let merge_prompt = format!(
-        "Pull Request acme/api#2 ({URL_2}) is approved and its checks pass. You are on its head branch feature-2. Check that it is ready, then merge it."
+        "Pull Request acme/api#2 ({URL_2}) is approved and its checks pass. You are on its head branch feature-2. Check that it is ready, then merge it. Immediately before gh pr merge, post the Markdown block below verbatim as a comment on {URL_2} using gh pr comment --body-file. If posting fails or its outcome is uncertain, stop without merging; do not blindly retry. The comment is the Markdown between BEGIN RESOLUTIONS and END RESOLUTIONS:\n\nBEGIN RESOLUTIONS\n## Review resolutions for acme/api#2\n\nNo Review Points were observed.\nEND RESOLUTIONS"
     );
     assert_eq!(prompt(&asked), merge_prompt);
     let command = asked.command.clone().expect("a command");

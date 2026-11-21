@@ -105,6 +105,9 @@ pub enum RefusalReason {
     TemplateUnusable {
         error: String,
     },
+    PromptInvalid {
+        error: String,
+    },
     JobRecordsUnreadable {
         error: String,
     },
@@ -342,6 +345,7 @@ impl fmt::Display for RefusalReason {
                 f,
                 "the prompts file's template for this kind is unusable: {error}"
             ),
+            Self::PromptInvalid { error } => write!(f, "the rendered prompt is unusable: {error}"),
             Self::JobRecordsUnreadable { error } => write!(
                 f,
                 "den can't read its Job records, so it can't tell whether this Work Item already has a Job: {error}"

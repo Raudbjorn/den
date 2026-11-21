@@ -6,6 +6,7 @@ use super::{
     Base, BaseRef, BranchStart, ChosenClone, CloneSource, InspectRequest, JobBranch, LaunchPlan,
     MainClone, NewCloneView, PathState, Refusal, RefusalReason, RegisteredWorktree, Remote,
     Renamed, ReviewRequest, Target, TargetChoice, WindowMode, WorkspaceView, Writability,
+    check_prompt,
     clone::{self, Candidate},
     cloning, command,
     inspect::CloneSearch,
@@ -13,7 +14,7 @@ use super::{
     kinds::{self, Facts},
     landing, names,
     prompts::{PromptFields, PromptKind, Prompts, PromptsError},
-    reviewers, trust, worktree_path,
+    resolutions, reviewers, trust, worktree_path,
 };
 use crate::{
     config::Config,
@@ -85,6 +86,8 @@ pub struct PlanInput<'a> {
     /// [`PromptKind::for_job`]).
     /// Land also reads its landing order and Held Repos.
     pub policy: &'a LinearWorkflowPolicy,
+    /// The same legacy marker prefixes used by the Decision and Points detail.
+    pub legacy_marker_prefixes: &'a [String],
     /// The environment variables the Job runs without (#70,
     /// [`crate::config::Config::job_removed_env`]).
     pub removed_env: &'a [String],
@@ -421,10 +424,37 @@ pub fn plan(input: &PlanInput<'_>) -> Result<LaunchPlan, Refusal> {
             .flat_map(|group| &group.held)
             .map(|m| m.url.clone())
             .collect(),
+        resolutions: match facts.step {
+            NextStep::Merge => {
+                resolutions::render(item, input.observation, input.legacy_marker_prefixes)?
+            }
+            NextStep::Land => facts
+                .landing
+                .iter()
+                .flat_map(|group| &group.members)
+                .map(|member| {
+                    resolutions::render(
+                        &member.pr.id(),
+                        input.observation,
+                        input.legacy_marker_prefixes,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .join("\n\n"),
+            _ => String::new(),
+        },
     };
     let prompt = prompts.render(kind, &fields);
     let permission_mode = job_permission_mode(facts.step, input.policy);
     let prompt = with_push_line(prompt, &facts, &branch_name, &remote, permission_mode);
+    // Never let the editor truncate a resolution comment the sheet must publish verbatim.
+    if matches!(facts.step, NextStep::Merge | NextStep::Land) {
+        check_prompt(&prompt).map_err(|error| {
+            Refusal::one(RefusalReason::PromptInvalid {
+                error: error.to_string(),
+            })
+        })?;
+    }
     // One suffix rule for the Job's names: the session carries the suffix the
     // worktree got, whether for a fresh start or a name another Job has.
     let session_name = match &facts.identifier {
