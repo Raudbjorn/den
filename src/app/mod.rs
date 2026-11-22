@@ -790,7 +790,7 @@ impl App {
         let Some(item) = self.selected.clone() else {
             return Vec::new();
         };
-        let Some(text) = view::points::of(
+        let Some(text) = crate::decide::points::of(
             self.shown.as_ref().map(|s| &s.observation),
             self.policies.legacy_marker_prefixes(),
             &item,

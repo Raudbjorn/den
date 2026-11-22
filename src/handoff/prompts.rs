@@ -7,7 +7,7 @@
 //! and line, and every other kind launches as before.
 //!
 //! ```toml
-//! address_review = "/gh-resolve {url}"
+//! address_review = "/gh-resolve {url}{review_notes}"
 //! fix_ci = "/diagnosing-bugs CI fails on {url}; you are on {branch}. Find out why and fix it."
 //! ```
 //!
@@ -48,17 +48,17 @@
 //! approving, requesting changes or posting), and it must use both.
 //!
 //! `address_review` alone has `{review_notes}` (#76, spec 0004 stories 37, 47
-//! and 53), which it must use. With no review-body Review Points left to
-//! address it is empty. Otherwise it lists each such review as `<url> (review
-//! <id>)`, never its text, and tells the Job to split each body into Points,
-//! settle each one, push with a plain push, then post one comment per review
-//! with a `den:point` marker and a one-line summary in its own words per
-//! Point, which den reads back (`decide::points`).
+//! and 53). It positions den's instructions; omitting it appends them.
+//! Complete observations with no blocking body Points add nothing. Otherwise
+//! the notes preserve Point numbers, reserve needs-decision Points for the
+//! user, and withhold the list when coverage is incomplete. They include
+//! links, identifiers and states only, never review text or marker summaries.
 //!
 //! `implement_linear` (#38) is a Linear Issue's Start or Implement template.
 //! It alone has `{identifier}`; defaults carry no issue title or description.
 
 use crate::config::{Location, location_of};
+use crate::decide::points::{PointRef, PointState, ReviewPoints};
 use crate::domain::{LinearWorkflowPolicy, MergeMethod, NextStep};
 use serde::Deserialize;
 use std::{
@@ -173,10 +173,6 @@ impl PromptKind {
             Self::Step(NextStep::Land) => {
                 &[("members", "or the Job never gets what the sheet chose")]
             }
-            Self::Step(NextStep::AddressReview) => &[(
-                "review_notes",
-                "or the Job never learns which review bodies to split into Review Points",
-            )],
             Self::ReviewLinear => &[
                 (
                     "linear_context",
@@ -314,29 +310,53 @@ const REVIEW_LINEAR_TEMPLATE: &str = "/code-review {url}{linear_context}{verdict
 /// What `{verdict_only}` is (spec 0002, story 70).
 const VERDICT_ONLY: &str = " Return your verdict to me only. Don't edit files, commit, push, approve, request changes, comment or post anywhere: I decide what gets published.";
 
-/// What `{review_notes}` is (#76): the reviews whose bodies still hold Review
-/// Points, by URL and id only, and how to split them and record each Point
-/// where den reads it back. den reads markers from the pull request's
-/// conversation comments only, one marker per line, with the summary on the
-/// next line (`domain::facts::parse_markers`). Nothing when there are none.
-fn review_notes(reviews: &[(String, u64)]) -> String {
-    if reviews.is_empty() {
-        return String::new();
-    }
-    let listed: Vec<String> = reviews
-        .iter()
-        .map(|(url, id)| format!("{url} (review {id})"))
-        .collect();
+/// Address review instructions from the same Points as the detail view.
+/// Partial observations cannot establish which bodies still need splitting.
+fn review_notes(points: &ReviewPoints) -> String {
+    let notes = if !points.complete() {
+        format!(
+            " Review Point coverage is incomplete: {}. The Point list is withheld. \
+Read all reviews and conversation comments on GitHub before splitting reviews or posting markers; \
+missing markers in this observation do not mean a review is not yet split.",
+            points.unread.join("; ")
+        )
+    } else {
+        let listed: Vec<String> = points
+            .blocking_bodies()
+            .filter_map(|point| {
+                let PointRef::Review { review, n } = point.reference else {
+                    return None;
+                };
+                let action = match (n, point.state) {
+                    (None, PointState::NotYetSplit) => "body not yet split".to_owned(),
+                    (None, PointState::NeedsDecision) => "whole review needs my decision; do not split or post markers for this review without my explicit decision".to_owned(),
+                    (Some(n), PointState::Open) => format!("existing Point {review}.{n} is open; keep its number"),
+                    (Some(n), PointState::NeedsDecision) => format!("Point {review}.{n} needs my decision; do not change it without my explicit decision"),
+                    _ => return None,
+                };
+                Some(format!("{} (review {review}): {action}", point.url.as_deref().unwrap_or("")))
+            })
+            .collect();
+        if listed.is_empty() {
+            return String::new();
+        }
+        format!(" Review Points to address: {}.", listed.join("; "))
+    };
     format!(
-        " These reviews still have points to address: {}. \
-Split each review's body into separate points, numbered from 1 within that review. \
-Fix, decline, mark as follow-up, or flag for my decision each point. \
-Push your commits with a plain push, never a force-push, before you reply. \
+        "{notes} Re-read the reviews and conversation comments before changing Points. \
+Split only bodies that are not yet split, numbering from 1 within each review. \
+For an already split review, address only its open Points: preserve their numbers and all settled Points; never re-split or renumber it. \
+Fix, decline, mark as follow-up, or flag for my decision each open Point. \
+A needs-decision Point, including a whole-review legacy decision, belongs to me: \
+do not change it or publish markers for it unless I explicitly supplied its decision for this Job. \
+If only decisions remain and I supplied none, ask me and stop. \
+Push any commits to this PR's head branch before posting fixed markers, using the explicit push command when one is supplied; never force-push. \
 Then post one comment on the pull request's conversation per review (gh pr comment, not a reply in a review thread). \
-In it, for each point, write a line that is exactly <!-- den:point <review id>.<n> <state> [<commit>] --> \
+For each Point you addressed, write either <!-- den:point <review id>.<n> <state> --> \
+or <!-- den:point <review id>.<n> fixed <commit> --> \
 and, on the very next line, a one-line summary of what you did in your own words, not the reviewer's. \
-<state> is one of open, fixed, declined, follow-up or needs-decision; after fixed, give the commit.",
-        listed.join(", ")
+<state> is open, declined, follow-up or needs-decision. For fixed, use the pushed commit's 7-40 hexadecimal characters without brackets. \
+Examples of the two exact marker forms: <!-- den:point 12345.1 open --> and <!-- den:point 12345.1 fixed abc1234 -->; substitute the actual Point and commit."
     )
 }
 
@@ -385,10 +405,9 @@ pub struct PromptFields {
     pub linear_issues: Vec<(String, String)>,
     /// A Linear Issue's identifier (`TEAM-123`); empty for GitHub Work Items.
     pub identifier: String,
-    /// Address review only: the reviews whose bodies still hold Review
-    /// Points to address, as (URL, review id), in the order den shows them.
-    /// Never their text.
-    pub review_notes: Vec<(String, u64)>,
+    /// Address review only: observed Points and coverage. Rendering uses only
+    /// body Point references, URLs and states, never summaries or reviewer text.
+    pub review_notes: ReviewPoints,
 }
 
 /// The default template of any kind.
@@ -449,7 +468,13 @@ impl Prompts {
     /// The prompt of `kind` with `fields` filled in.
     pub fn render(&self, kind: impl Into<PromptKind>, fields: &PromptFields) -> String {
         // Templates are validated when loaded, so every placeholder is known.
-        fill(self.template(kind), fields)
+        let kind = kind.into();
+        let mut prompt = fill(self.template(kind), fields);
+        // Existing custom templates still receive den's instructions (#106).
+        if kind == PromptKind::Step(NextStep::AddressReview) && !self.uses(kind, "review_notes") {
+            prompt.push_str(&review_notes(&fields.review_notes));
+        }
+        prompt
     }
 }
 

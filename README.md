@@ -77,11 +77,17 @@ address_review = "Read the review threads on {url}, address valid findings, and 
 ```
 
 Supported placeholders are `{repo}`, `{number}`, `{url}`, `{title}` and `{branch}`.
-`address_review` must also use `{review_notes}`: the reviews whose bodies still
-hold Review Points, named by URL and id (never their text), with den's
-instructions for splitting them and posting the `den:point` markers den reads
-back. It is empty when there are none. A template without it makes only Address
-review unusable. Use `{{` and `}}` for literal braces. Malformed configuration or prompts are
+`address_review` can use `{review_notes}` to position den's review instructions;
+when omitted, den appends them so existing templates keep working. The notes
+name unsplit reviews and existing open Point numbers, preserve settled Points,
+and reserve needs-decision Points (including legacy whole-review decisions) for
+your explicit decision. Incomplete coverage withholds the list and requires a
+full read of GitHub reviews and conversation comments before changing markers.
+Only URLs, identifiers, states and coverage enter the notes, never review text
+or marker summaries. Complete observations with no blocking body Points add
+nothing. Markers use `<!-- den:point <review id>.<n> <state> -->`, or
+`<!-- den:point <review id>.<n> fixed <commit> -->` with an unbracketed commit.
+Use `{{` and `}}` for literal braces. Malformed configuration or prompts are
 reported instead of silently replaced.
 
 Templates set a Job's task; they can't change its **Ground Rules**. Every Job

@@ -807,7 +807,7 @@ fn without_claude_code_on_path_a_kitty_launch_is_refused() {
 fn the_prompts_file_overrides_a_kinds_default_prompt() {
     let prompts = prompts::parse(
         std::path::Path::new("prompts.toml"),
-        // `{review_notes}` is required since #76; PR 7 has no review body to split.
+        // Position den's notes explicitly; PR 7 has no review body to split.
         "address_review = \"/gh-resolve {url} then summarise for {repo}#{number} on {branch}{review_notes}\"\n",
     );
     let mut harness = Harness::new(Ok(launch_config(&[])));

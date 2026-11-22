@@ -611,6 +611,42 @@ fn start_fresh_on_a_pr_ends_the_prompt_with_how_to_push_back_to_the_prs_branch()
 }
 
 #[test]
+fn fresh_review_notes_defer_to_the_explicit_push_back_command() {
+    let observed = ObservationBuilder::new()
+        .owner("octo")
+        .repo("octo/app")
+        .pull_request(
+            pr("octo/app", 7)
+                .author(ME)
+                .changes_requested()
+                .review_body(
+                    100,
+                    "alice",
+                    den::domain::facts::ReviewVerdict::Commented,
+                    "2026-11-10T10:00:00Z",
+                    true,
+                ),
+        );
+    let mut harness = harness_observing(observed, |h| live_job(h, 7));
+    press(&mut harness, Key::Char('c'));
+    press(&mut harness, Key::Char('f'));
+    let ready = sheet(&harness);
+    assert_eq!(ready.status, LaunchStatus::Ready, "{}", messages(ready));
+    let shown = ready.prompt.as_ref().unwrap().text.clone();
+    assert!(
+        shown.contains("using the explicit push command when one is supplied"),
+        "{shown}"
+    );
+    assert!(
+        shown.ends_with("Push with: git push upstream HEAD:feature-7"),
+        "{shown}"
+    );
+    assert!(!shown.contains("plain push"), "{shown}");
+    press(&mut harness, Key::Enter);
+    assert_eq!(launch_plans(&harness)[0].prompt, shown);
+}
+
+#[test]
 fn a_plain_launch_on_the_prs_own_branch_has_no_push_line() {
     // Without a fresh start the Job is on `feature-7` itself: `git push` works.
     let mut harness = harness_with(|_| {});

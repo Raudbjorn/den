@@ -26,7 +26,7 @@ impl PromptEditor {
             .chars()
             // One line: line breaks in a template become spaces.
             .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-            .take(MAX_PROMPT_CHARS)
+            // Keep generated instructions intact so validation refuses an oversized prompt.
             .collect();
         let cursor = chars.len();
         Self { chars, cursor }

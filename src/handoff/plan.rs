@@ -17,15 +17,11 @@ use super::{
 };
 use crate::{
     config::Config,
-    decide::{
-        Decision,
-        points::{PointRef, review_points},
-    },
+    decide::{Decision, points},
     domain::{
         LinearWorkflowPolicy, MergeMethods, NextStep, Observation, RepoId, WorkItemId,
         facts::Reviewer,
     },
-    ordering::same_work_item,
 };
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -423,9 +419,14 @@ pub fn plan(input: &PlanInput<'_>) -> Result<LaunchPlan, Refusal> {
         },
         identifier: facts.identifier.clone().unwrap_or_default(),
         review_notes: if kind == PromptKind::Step(NextStep::AddressReview) {
-            review_notes(decision, input.observation, input.legacy_marker_prefixes)
+            points::of(
+                Some(input.observation),
+                input.legacy_marker_prefixes,
+                &decision.item.id,
+            )
+            .unwrap_or_default()
         } else {
-            Vec::new()
+            Default::default()
         },
         landing_members: facts
             .landing
@@ -518,40 +519,6 @@ pub fn plan(input: &PlanInput<'_>) -> Result<LaunchPlan, Refusal> {
 /// The Linear Issues `decision`'s Pull Request is attached to (its Landing
 /// Groups, #35), as (identifier, URL) from the Observation; identifiers and
 /// URLs only, never a title or description.
-/// What `{review_notes}` lists (#76): each review of `decision`'s Pull Request
-/// whose body still holds a blocking Review Point (open, not yet split or
-/// needing a decision), once, as (URL, review id). The Points are worked out
-/// as `decide` works them out, so the Job is told about exactly the reviews
-/// that hold the PR at Address review. Empty for anything else.
-fn review_notes(
-    decision: &Decision,
-    observation: &Observation,
-    prefixes: &[String],
-) -> Vec<(String, u64)> {
-    let Some(pr) = observation
-        .pull_requests
-        .iter()
-        .find(|pr| same_work_item(&pr.id(), &decision.item.id))
-    else {
-        return Vec::new();
-    };
-    let points = review_points(
-        pr.details.as_ref(),
-        pr.author.as_deref(),
-        &observation.viewer.login,
-        prefixes,
-    );
-    let mut reviews: Vec<(String, u64)> = Vec::new();
-    for point in points.blocking_bodies() {
-        if let (PointRef::Review { review, .. }, Some(url)) = (&point.reference, &point.url)
-            && !reviews.iter().any(|(_, id)| id == review)
-        {
-            reviews.push((url.clone(), *review));
-        }
-    }
-    reviews
-}
-
 fn linear_issues(decision: &Decision, observation: &Observation) -> Vec<(String, String)> {
     decision
         .landing

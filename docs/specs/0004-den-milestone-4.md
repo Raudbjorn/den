@@ -188,7 +188,11 @@ GitHub stays read-only for den (ADR-0002). Linear writes stay as ADR-0004 allows
 - **New and changed placeholders.** Each required placeholder follows the existing rule: a custom template that lacks it makes only its own kind unusable, and the error names the file and line.
   - `merge` requires `{head}` (the full head commit den observed) and `{resolutions}`, and may use `{merge_method}`.
   - `land` requires `{resolutions}` (one block per member) and may use `{merge_method}`.
-  - `address_review` requires `{review_notes}`. With no review-body Points it is empty. Otherwise it is an instruction listing each review as `<url> (review <id>)`. The instruction says: split each body into Points; fix, decline, follow up or flag each one; push with a plain push before replying; post one reply per review with, per Point, a `<!-- den:point <review id>.<n> <state> [<commit>] -->` line immediately followed by a one-line summary.
+  - `address_review` uses `{review_notes}` to position den's instructions; if omitted, den appends them, preserving older custom templates (review on #106 supersedes the original required-placeholder behavior).
+    - Complete observations with no blocking review-body Points add nothing. Otherwise the notes list review URLs and ids with the existing blocking Point numbers and states, never review text or marker summaries.
+    - Split only unsplit bodies. Preserve existing numbers and settled Points; work on open Points without re-splitting. A needs-decision Point, including a legacy whole-review decision, requires the user's explicit decision for that Job before changing its state or posting markers for it.
+    - With incomplete Point coverage, withhold the list and require a full read of reviews and conversation comments before splitting or posting markers; an unseen marker is not evidence that a review is unsplit.
+    - Push commits to the PR head before fixed markers, honoring an explicit push command and never force-pushing. Post one conversation comment per review with each addressed Point's marker alone on its line and a one-line summary immediately after it. Use `<!-- den:point <review id>.<n> <state> -->` for open, declined, follow-up or needs-decision, or `<!-- den:point <review id>.<n> fixed <commit> -->` with an unbracketed 7-40 hex commit.
   - `add_screenshots` is a new kind, with the generic default described in story 62.
 - **Changed defaults:**
   - Merge: "check it is ready, post `{resolutions}` verbatim as a comment, then `gh pr merge --match-head-commit {head}` with `{merge_method}`".
@@ -358,7 +362,7 @@ Tests go through milestone 3's seams: `decide`, the App with fake ports, and ren
   - Review Points applying to every Owner, not only Linear Workflows;
   - the "resolved" state for a resolved thread;
   - `legacy_marker_prefixes` being top-level, with its character rule;
-  - `{review_notes}`, `{head}` and `{resolutions}` being required placeholders;
+  - `{head}` and `{resolutions}` being required placeholders, and `{review_notes}` being appended when omitted;
   - only marker lines being kept from comments, plus the summary line after each of the viewer's own `den:point` markers;
   - per-PR bounds making Points coverage partial;
   - a parked issue still showing Land;
