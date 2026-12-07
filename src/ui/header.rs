@@ -4,7 +4,7 @@
 use super::{
     Theme, UiError,
     glyphs::{self, Glyphs},
-    templates,
+    templates, text,
 };
 use crate::app::view_model::{Header, ScopeSegment};
 use crepuscularity_tui::{TemplateContext, TemplateValue};
@@ -23,11 +23,28 @@ const SEGMENT_MARK_COLS: usize = 2;
 
 pub fn draw(frame: &mut Frame, theme: &Theme, header: &Header, area: Rect) -> Result<(), UiError> {
     let glyphs = glyphs::for_profile(theme.profile().glyphs);
+    let has_filter = header.filter_active || !header.filter.is_empty();
+    let filter_text = if has_filter {
+        let raw = if header.filter_active {
+            format!("/{}{}", header.filter, glyphs.cursor)
+        } else {
+            format!("/{}", header.filter)
+        };
+        let max_filter = usize::from(area.width / 2).max(4);
+        format!(" {}", glyphs.fit(&raw, max_filter.saturating_sub(1).max(1)))
+    } else {
+        String::new()
+    };
+    let filter_cols = text::cells(&filter_text).max(1);
     let mut ctx = TemplateContext::default();
     ctx.set("brand", BRAND)
         .set("scope", glyphs.text(&header.scope).as_ref())
         .set("scopes", segments(header, area.width, &glyphs))
         .set("status", glyphs.text(&header.status).as_ref())
+        .set("has_filter", has_filter)
+        .set("filter_active", header.filter_active)
+        .set("filter_text", filter_text.as_str())
+        .set("filter_cols", filter_cols.to_string())
         .set("coverage", glyphs.text(&header.coverage).as_ref())
         .set("coverage_complete", header.coverage_complete)
         .set("complete_glyph", glyphs.complete)

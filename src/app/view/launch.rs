@@ -40,6 +40,8 @@ pub fn build(sheet: &Sheet) -> LaunchSheet {
         linear_writes: Vec::new(),
         command: None,
         messages: Vec::new(),
+        prompt_scroll: sheet.prompt_scroll,
+        command_scroll: sheet.command_scroll,
     };
     match &sheet.state {
         SheetState::ChooseRepo => {
@@ -127,6 +129,10 @@ pub fn build(sheet: &Sheet) -> LaunchSheet {
                     "o open existing: a new window in this worktree, resuming session {}",
                     check.job.session
                 ),
+                Tone::Plain,
+            ));
+            view.messages.push(message(
+                "w focus window: bring this Job's open Kitty window to the front",
                 Tone::Plain,
             ));
             view.messages.push(match &sheet.launch_refused {
@@ -326,6 +332,8 @@ pub fn build_release(sheet: &ReleaseSheet) -> LaunchSheet {
         linear_writes: Vec::new(),
         command: None,
         messages: Vec::new(),
+        prompt_scroll: 0,
+        command_scroll: 0,
     };
     (view.status, view.headline) = match &sheet.state {
         ReleaseState::Ready => (

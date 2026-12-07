@@ -17,8 +17,14 @@ use den::{
         command, names,
     },
     jobs::{FileJobStore, JobRecord, JobSubject},
-    launcher::{LaunchEnvironment, clipboard_invocation, window_mode},
-    ports::{JobStore, LaunchError, Launcher, Workspace, WorktreeAdd, WorktreeStart},
+    launcher::{
+        KittyControl, LaunchEnvironment, clipboard_invocation, ensure_window_exists_in,
+        find_self_window_for_pid, parse_ls_entries, parse_ls_json, window_mode,
+    },
+    ports::{
+        JobStore, KittyWindow, LaunchError, Launcher, TerminalControl, Workspace, WorktreeAdd,
+        WorktreeStart,
+    },
     process::{Invocation, OutputMode},
     workspace::GitWorkspace,
 };
@@ -748,6 +754,7 @@ fn job_records_are_appended_and_an_unreadable_file_is_never_overwritten() {
         session: format!("s{n}"),
         launched_at: "2026-11-20T10:00:00Z".parse().unwrap(),
         permission_mode: None,
+        outcome: None,
     };
     store.record(&job(1)).unwrap();
     store.record(&job(2)).unwrap();
@@ -844,6 +851,7 @@ fn dens_appending_job_records_at_once_keep_every_record() {
         session: format!("s{n}"),
         launched_at: "2026-11-20T10:00:00Z".parse().unwrap(),
         permission_mode: None,
+        outcome: None,
     };
     // Each writer has its own store and its own lock file handle, as two den
     // processes would.
@@ -929,6 +937,7 @@ fn a_record_that_exceeds_the_read_limit_keeps_the_existing_history_readable() {
         session: String::new(),
         launched_at: "2026-11-20T10:00:00Z".parse().unwrap(),
         permission_mode: None,
+        outcome: None,
     };
     let overhead =
         serde_json::to_vec_pretty(&serde_json::json!({"format": JOBS_FORMAT, "jobs": [&job]}))
@@ -1190,4 +1199,272 @@ fn the_git_workspace_reads_installed_plugins_and_tolerates_a_bad_list() {
         workspace.installed_plugins(&claude),
         PluginsRead::NotChecked(why) if why.contains("isn't there")
     ));
+}
+
+// ---- kitty remote control (Step 9) ----
+
+#[test]
+fn kitty_control_from_env_returns_none_when_kitty_listen_on_is_unset()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Pure lookup cases: unset, empty, whitespace, missing kitty on PATH, and valid.
+    let bin = tempfile::tempdir()?;
+    let fake_kitty = bin.path().join("kitty");
+    std::fs::write(&fake_kitty, "#!/bin/sh\nexit 0\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_kitty, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let path_with_kitty = bin.path().as_os_str().to_os_string();
+
+    assert!(
+        KittyControl::from_lookup(
+            |name| match name {
+                "PATH" => Some(path_with_kitty.clone()),
+                _ => None,
+            },
+            1000,
+        )
+        .is_none(),
+        "unset KITTY_LISTEN_ON must return None"
+    );
+    assert!(
+        KittyControl::from_lookup(
+            |name| match name {
+                "KITTY_LISTEN_ON" => Some("   ".into()),
+                "PATH" => Some(path_with_kitty.clone()),
+                _ => None,
+            },
+            1000,
+        )
+        .is_none(),
+        "blank KITTY_LISTEN_ON must return None"
+    );
+    assert!(
+        KittyControl::from_lookup(
+            |name| match name {
+                "KITTY_LISTEN_ON" => Some("unix:/tmp/kitty-test".into()),
+                "PATH" => Some("/nonexistent-den-test-dir".into()),
+                _ => None,
+            },
+            1000,
+        )
+        .is_none(),
+        "missing kitty on PATH must return None"
+    );
+    let ctrl = KittyControl::from_lookup(
+        |name| match name {
+            "KITTY_LISTEN_ON" => Some("unix:/tmp/kitty-test".into()),
+            "PATH" => Some(path_with_kitty.clone()),
+            _ => None,
+        },
+        4242,
+    )
+    .ok_or("expected Some(KittyControl)")?;
+    assert_eq!(ctrl.socket(), "unix:/tmp/kitty-test");
+    assert_eq!(ctrl.self_pid(), 4242);
+
+    // Exercise `KittyControl::from_env()` directly with `KITTY_LISTEN_ON` unset
+    // (re-execing this test in a clean env if the outer shell runs inside Kitty).
+    if std::env::var_os("KITTY_LISTEN_ON").is_none() {
+        assert!(KittyControl::from_env().is_none());
+    } else if std::env::var_os("DEN_KITTY_FROM_ENV_CHILD").is_none() {
+        let exe = std::env::current_exe()?;
+        let output = Command::new(exe)
+            .args([
+                "--exact",
+                "kitty_control_from_env_returns_none_when_kitty_listen_on_is_unset",
+            ])
+            .env_remove("KITTY_LISTEN_ON")
+            .env("DEN_KITTY_FROM_ENV_CHILD", "1")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "child test failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parse_ls_json_and_find_self_window_for_pid_fail_closed_on_stale_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    let raw = r#"[
+      {
+        "id": 1,
+        "tabs": [
+          {
+            "id": 2,
+            "windows": [
+              {
+                "id": 10,
+                "pid": 1111,
+                "cwd": "/home/me/dev/den",
+                "title": "den",
+                "is_focused": true,
+                "is_self": true,
+                "user_vars": { "den_home": "1" },
+                "foreground_processes": [
+                  { "pid": 4242, "cwd": "/home/me/dev/den", "cmdline": ["den"] }
+                ]
+              },
+              {
+                "id": 20,
+                "pid": 2222,
+                "cwd": "/home/me/dev/app/.claude/worktrees/feature-7",
+                "title": "claude job",
+                "is_focused": false,
+                "is_self": false,
+                "user_vars": {},
+                "foreground_processes": [
+                  { "pid": 3333, "cwd": "/home/me/dev/app/.claude/worktrees/feature-7", "cmdline": ["claude", "-n", "app-pr7-address-review"] }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]"#;
+
+    let windows = parse_ls_json(raw)?;
+    assert_eq!(
+        windows,
+        vec![
+            KittyWindow {
+                id: 10,
+                title: "den".to_owned(),
+                is_focused: true,
+                cwd: Some(PathBuf::from("/home/me/dev/den")),
+                foreground_cmdlines: vec![vec!["den".to_owned()]],
+            },
+            KittyWindow {
+                id: 20,
+                title: "claude job".to_owned(),
+                is_focused: false,
+                cwd: Some(PathBuf::from("/home/me/dev/app/.claude/worktrees/feature-7")),
+                foreground_cmdlines: vec![vec![
+                    "claude".to_owned(),
+                    "-n".to_owned(),
+                    "app-pr7-address-review".to_owned(),
+                ]],
+            },
+        ]
+    );
+    assert!(parse_ls_json("not json").is_err());
+    assert!(parse_ls_json("{}").is_err());
+
+    assert_eq!(ensure_window_exists_in(&windows, "20", "focus"), Ok(20));
+    assert!(ensure_window_exists_in(&windows, "99", "focus").is_err());
+    assert!(ensure_window_exists_in(&windows, "20 or state:focused", "focus").is_err());
+
+    let entries = parse_ls_entries(raw)?;
+    // Exact match: env id 10 hosts pid 4242.
+    assert_eq!(
+        find_self_window_for_pid(&entries, Some(10), 4242).map(|w| w.window.id),
+        Some(10)
+    );
+    // Stale env id 20 (does not host 4242): falls back to the window actually hosting 4242.
+    assert_eq!(
+        find_self_window_for_pid(&entries, Some(20), 4242).map(|w| w.window.id),
+        Some(10)
+    );
+    // Stale env id 20 when NO window hosts self_pid 9999: fails closed (None),
+    // never returning window 20 or blindly trusting is_self/den_home.
+    assert!(find_self_window_for_pid(&entries, Some(20), 9999).is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn kitty_control_verbs_verify_window_exists_and_refuse_stale_or_self_window()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir()?;
+    let log_file = temp.path().join("kitty.log");
+    let ls_json = r#"[{"id":1,"tabs":[{"id":2,"windows":[
+      {"id":10,"pid":4242,"cwd":"/tmp/den","title":"den","is_focused":true,"is_self":true,"foreground_processes":[{"pid":4242,"cmdline":["den"]}]},
+      {"id":20,"pid":5000,"cwd":"/tmp/wt-7","title":"job","is_focused":false,"is_self":false,"foreground_processes":[{"pid":5001,"cmdline":["claude","-n","app-pr7"]}]}
+    ]}]}]"#;
+    let ls_file = temp.path().join("ls.json");
+    std::fs::write(&ls_file, ls_json)?;
+
+    let script = format!(
+        r#"#!/bin/sh
+cmd="$4"
+printf '%s\n' "$*" >> "{log}"
+case "$cmd" in
+  ls)
+    cat "{ls}"
+    ;;
+  get-text)
+    printf 'screen line 1\nscreen line 2\n'
+    ;;
+  send-text)
+    body="$(cat)"
+    printf 'STDIN:%s\n' "$body" >> "{log}"
+    ;;
+  focus-window|close-window)
+    ;;
+  *)
+    echo "unexpected subcommand: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+        log = log_file.display(),
+        ls = ls_file.display(),
+    );
+    let fake_kitty = temp.path().join("kitty");
+    std::fs::write(&fake_kitty, script)?;
+    std::fs::set_permissions(&fake_kitty, std::fs::Permissions::from_mode(0o755))?;
+
+    let path_val = temp.path().as_os_str().to_os_string();
+    let ctrl = KittyControl::from_lookup(
+        |name| match name {
+            "KITTY_LISTEN_ON" => Some("unix:/tmp/fake.sock".into()),
+            "KITTY_WINDOW_ID" => Some("10".into()),
+            "PATH" => Some(path_val.clone()),
+            _ => None,
+        },
+        4242,
+    )
+    .map(|c| c.with_submit_delay(Duration::ZERO))
+    .ok_or("expected KittyControl")?;
+
+    let windows = ctrl.list_windows()?;
+    assert_eq!(windows.len(), 2);
+    ctrl.focus_window("20")?;
+    let text = ctrl.get_window_text("20")?;
+    assert_eq!(text, "screen line 1\nscreen line 2\n");
+    ctrl.send_text("20", "continue please")?;
+    ctrl.close_window("20")?;
+
+    // Stale/missing window ids and den's own window fail closed without issuing
+    // focus-window, send-text, or close-window RPCs.
+    assert!(ctrl.focus_window("999").is_err());
+    assert!(ctrl.send_text("999", "must-not-send").is_err());
+    assert!(ctrl.close_window("999").is_err());
+    assert!(ctrl.send_text("10", "must-not-hit-self").is_err());
+    assert!(ctrl.close_window("10").is_err());
+    assert!(ctrl.send_text("20 or state:focused", "injection").is_err());
+
+    let log = std::fs::read_to_string(&log_file)?;
+    assert!(log.contains("@ --to unix:/tmp/fake.sock focus-window --match id:20"), "{log}");
+    assert!(
+        log.contains(
+            "@ --to unix:/tmp/fake.sock send-text --match id:20 --bracketed-paste enable --stdin"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("STDIN:continue please"), "{log}");
+    assert!(log.contains("@ --to unix:/tmp/fake.sock close-window --match id:20"), "{log}");
+    assert!(!log.contains("id:999"), "stale id must never be sent to kitty: {log}");
+    assert!(!log.contains("must-not-send"), "stale id must never send text: {log}");
+    assert!(!log.contains("must-not-hit-self"), "self window must never receive text: {log}");
+    assert!(!log.contains("id:10"), "self window must never be mutated: {log}");
+    Ok(())
 }

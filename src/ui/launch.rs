@@ -24,11 +24,11 @@ pub const LABEL_COLS: u16 = 12;
 /// Rows above the first line: top padding, label, spacer.
 const CHROME_ROWS: u16 = 3;
 /// The most rows the prompt field takes.
-const PROMPT_MAX_ROWS: usize = 6;
+pub const PROMPT_MAX_ROWS: usize = 12;
 /// The most rows a Request review's reviewers field takes.
 const REVIEWERS_MAX_ROWS: usize = 2;
 /// The most rows the command takes.
-const COMMAND_MAX_ROWS: usize = 4;
+pub const COMMAND_MAX_ROWS: usize = 8;
 /// The most rows the title takes.
 const TITLE_MAX_ROWS: usize = 2;
 
@@ -90,20 +90,10 @@ pub fn lines(sheet: &LaunchSheet, width: usize, rows: usize, glyphs: glyphs::Gly
             labelled("", &prefixed(glyph, &m.text), width, style)
         })
         .collect();
-    let prompt = sheet
-        .prompt
-        .as_ref()
-        .map(|p| input_lines("PROMPT", p, width, PROMPT_MAX_ROWS, glyphs))
-        .unwrap_or_default();
     let reviewers = sheet
         .reviewers
         .as_ref()
-        .map(|r| input_lines("REVIEWERS", r, width, REVIEWERS_MAX_ROWS, glyphs))
-        .unwrap_or_default();
-    let command: Vec<Line> = sheet
-        .command
-        .as_ref()
-        .map(|c| labelled("COMMAND", c, width, LineStyle::Muted))
+        .map(|r| input_lines("REVIEWERS", r, width, REVIEWERS_MAX_ROWS, 0, glyphs))
         .unwrap_or_default();
     let linear_writes: Vec<Line> = sheet
         .linear_writes
@@ -129,8 +119,29 @@ pub fn lines(sheet: &LaunchSheet, width: usize, rows: usize, glyphs: glyphs::Gly
     let linear_writes = take(&linear_writes, usize::MAX, &mut left, width, glyphs);
     let messages = take(&messages, usize::MAX, &mut left, width, glyphs);
     let reviewers = take(&reviewers, REVIEWERS_MAX_ROWS, &mut left, width, glyphs);
-    let prompt = take(&prompt, PROMPT_MAX_ROWS, &mut left, width, glyphs);
-    let command = take(&command, COMMAND_MAX_ROWS, &mut left, width, glyphs);
+    let prompt_cap = PROMPT_MAX_ROWS.min(left);
+    let prompt = sheet
+        .prompt
+        .as_ref()
+        .map(|p| {
+            let scrolled =
+                input_lines("PROMPT", p, width, prompt_cap, sheet.prompt_scroll, glyphs);
+            if p.editing {
+                take(&scrolled, prompt_cap, &mut left, width, glyphs)
+            } else {
+                take_with_more(&scrolled, prompt_cap, &mut left, width, glyphs)
+            }
+        })
+        .unwrap_or_default();
+    let command_cap = COMMAND_MAX_ROWS.min(left);
+    let command = sheet
+        .command
+        .as_ref()
+        .map(|c| {
+            let scrolled = command_lines(c, width, command_cap, sheet.command_scroll);
+            take_with_more(&scrolled, command_cap, &mut left, width, glyphs)
+        })
+        .unwrap_or_default();
     let fields = if full_fields.len() <= left {
         full_fields
     } else if inline_fields.len() <= left {
@@ -206,6 +217,43 @@ fn cut(section: &[Line], n: usize, width: usize, glyphs: glyphs::Glyphs) -> Vec<
     kept
 }
 
+/// Up to `cap` lines of a scrollable `section`, appending `[+N lines]` when
+/// lines remain below the viewport.
+fn take_with_more(
+    section: &[Line],
+    cap: usize,
+    left: &mut usize,
+    width: usize,
+    glyphs: glyphs::Glyphs,
+) -> Vec<Line> {
+    let n = section.len().min(cap).min(*left);
+    *left -= n;
+    let mut kept: Vec<Line> = section.iter().take(n).cloned().collect();
+    let remaining = section.len().saturating_sub(n);
+    if remaining > 0
+        && let Some(last) = kept.last_mut()
+    {
+        let suffix = format!("{} [+{remaining} lines]", glyphs.ellipsis);
+        last.1 = text::end_with(last.1.trim_end(), width, &suffix);
+    }
+    kept
+}
+
+/// Command lines wrapped to `width` and scrolled by `scroll`, keeping the
+/// `"COMMAND"` label on the first visible row.
+fn command_lines(command: &str, width: usize, max_rows: usize, scroll: usize) -> Vec<Line> {
+    let rows = text::wrap(command, width);
+    let first = scroll.min(rows.len().saturating_sub(max_rows));
+    rows.into_iter()
+        .skip(first)
+        .enumerate()
+        .map(|(i, row)| {
+            let label = if i == 0 { "COMMAND" } else { "" };
+            (label.to_owned(), row, LineStyle::Muted)
+        })
+        .collect()
+}
+
 /// Where a field's note goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Notes {
@@ -259,6 +307,7 @@ fn input_lines(
     prompt: &PromptField,
     width: usize,
     max_rows: usize,
+    scroll: usize,
     glyphs: glyphs::Glyphs,
 ) -> Vec<Line> {
     let mut chars: Vec<String> = prompt.text.chars().map(String::from).collect();
@@ -286,10 +335,13 @@ fn input_lines(
         }
     }
     rows.push(row);
-    let first = cursor_row
-        .saturating_sub(max_rows.saturating_sub(1))
-        .min(rows.len());
-    let first = if prompt.editing { first } else { 0 };
+    let first = if prompt.editing {
+        cursor_row
+            .saturating_sub(max_rows.saturating_sub(1))
+            .min(rows.len())
+    } else {
+        scroll.min(rows.len().saturating_sub(max_rows))
+    };
     let style = if prompt.editing {
         LineStyle::InputActive
     } else {
@@ -369,6 +421,7 @@ mod tests {
             &field,
             80,
             6,
+            0,
             glyphs::for_profile(GlyphProfile::Ascii),
         );
         assert_eq!(
@@ -409,6 +462,8 @@ mod tests {
             linear_writes: vec!["Linear: assign TEAM-8 to Me Myself (you)".to_owned(), long],
             command: Some("kitty --detach claude".to_owned()),
             messages: Vec::new(),
+            prompt_scroll: 0,
+            command_scroll: 0,
         };
         let width = 60;
         let lines = lines(
@@ -465,7 +520,7 @@ mod tests {
                     cursor,
                     editing: true,
                 };
-                let rows = input_lines("PROMPT", &prompt, 58, PROMPT_MAX_ROWS, glyphs);
+                let rows = input_lines("PROMPT", &prompt, 58, PROMPT_MAX_ROWS, 0, glyphs);
                 assert!(rows.iter().all(|(_, row, _)| row.width() <= 58));
                 assert!(
                     rows.iter()
@@ -505,6 +560,8 @@ mod tests {
             linear_writes: Vec::new(),
             command: Some(command),
             messages: Vec::new(),
+            prompt_scroll: 0,
+            command_scroll: 0,
         };
         for profile in [GlyphProfile::Unicode, GlyphProfile::Ascii] {
             let glyphs = glyphs::for_profile(profile);
@@ -516,7 +573,10 @@ mod tests {
                 .collect();
             assert_eq!(command.len(), COMMAND_MAX_ROWS, "{profile:?}: {lines:#?}");
             let last = command.last().copied().unwrap_or_default();
-            assert!(last.ends_with(glyphs.ellipsis), "{profile:?}: {last:?}");
+            assert!(
+                last.contains(glyphs.ellipsis) && last.ends_with("[+2 lines]"),
+                "{profile:?}: {last:?}"
+            );
             for (_, text, _) in &lines {
                 assert!(text::cells(text) <= WIDTH, "{profile:?}: {text:?}");
                 if profile == GlyphProfile::Ascii {

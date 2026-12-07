@@ -22,6 +22,8 @@ pub fn build(state: &State<'_>) -> Header {
         coverage,
         coverage_complete,
         repos: coverage::by_repo(state),
+        filter: state.filter.to_owned(),
+        filter_active: state.filter_active,
     }
 }
 

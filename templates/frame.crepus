@@ -28,6 +28,10 @@ div w-full h-full flex-col bg-[#aa0018]
         span w-[16] bg-[#aa0001] text-[#aa0007] "{segment}"
   div h-[1] flex-row px-2
     span flex-1 text-[#aa0007] "{status}"
+    if {filter_active}
+      span w-[{filter_cols}] bg-[#aa0003] text-[#aa0006] "{filter_text}"
+    else if {has_filter}
+      span w-[{filter_cols}] bg-[#aa0001] text-[#aa0009] "{filter_text}"
   div h-[1] flex-row px-2
     if {coverage_complete}
       span w-[2] text-[#aa000d] "{complete_glyph}"

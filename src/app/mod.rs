@@ -55,6 +55,8 @@ enum OverlayState {
     Launch(Box<launch::Sheet>),
     /// The Mark for release sheet (#38).
     Release(Box<release::ReleaseSheet>),
+    /// The command palette (`:` or `?`).
+    Palette(overlay::PaletteState),
 }
 
 /// A survey answer held until the startup cache read answers.
@@ -86,6 +88,8 @@ pub struct App {
     decisions: Vec<Decision>,
     /// The Scope, and the sidebar's focus and cursor.
     scope: ScopeState,
+    /// Active text filter over the list (`/`).
+    filter: String,
     /// The last survey's failure, when it produced no Observation.
     failure: Option<SurveyFailure>,
     selected: Option<WorkItemId>,
@@ -163,6 +167,7 @@ impl App {
             ordered: Vec::new(),
             decisions: Vec::new(),
             scope: ScopeState::default(),
+            filter: String::new(),
             failure: None,
             selected: None,
             detail_page: 0,
@@ -274,6 +279,7 @@ impl App {
             Event::JobsChecked { outcome } => self.jobs_checked(outcome),
             Event::UpstreamsStored { outcome } => self.upstreams_stored(outcome),
             Event::Copied { item, outcome } => self.copy_finished(item, outcome),
+            Event::Notice { message } => self.notice_received(message),
         };
         effects.extend(self.finish_land_check());
         (self.view(), effects)
@@ -291,6 +297,8 @@ impl App {
             all_decisions: &self.ordered,
             owners: self.owners(),
             scope: &self.scope,
+            filter: &self.filter,
+            filter_active: self.scope.focus == Focus::Filter,
             sidebar: self.sidebar_entries(),
             failure: self.failure.as_ref(),
             selected: self.selected_index(),
@@ -399,6 +407,9 @@ impl App {
             }
             Effect::StoreCache { .. } => "save cache",
             Effect::CheckJobs => "check Jobs",
+            Effect::RecordJobOutcome { .. } => "record Job outcome",
+            Effect::FocusJobWindow { .. } => "focus Kitty window",
+            Effect::SendJobText { .. } => "send text to Kitty window",
             Effect::Quit => "quit",
             Effect::Log(_) => "log",
         };
@@ -478,6 +489,16 @@ impl App {
         {
             return self.release_key(sheet, key);
         }
+        // And the command palette.
+        if let Some(OverlayState::Palette(_)) = &self.overlay
+            && let Some(OverlayState::Palette(palette)) = self.overlay.take()
+        {
+            return self.palette_key(palette, key);
+        }
+        // Typing into the `/` filter claims keys before scope and list navigation.
+        if self.scope.focus == Focus::Filter {
+            return self.filter_key(key);
+        }
         if matches!(key, Key::PageUp | Key::PageDown) {
             self.detail_page =
                 self.detail_page
@@ -520,6 +541,23 @@ impl App {
             Key::Char('c') => self.open_launch_sheet(),
             Key::Char('u') if self.scope.focus == Focus::Sidebar => self.toggle_upstream(),
             Key::Char('m') => self.copy_markers(),
+            Key::Char('f') => self.focus_live_job(),
+            Key::Char('/') => {
+                if matches!(self.overlay, Some(OverlayState::DetailSheet)) {
+                    self.overlay = None;
+                }
+                self.scope.focus = Focus::Filter;
+                Vec::new()
+            }
+            Key::Char(':') | Key::Char('?') => {
+                self.open_palette();
+                Vec::new()
+            }
+            Key::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.apply_scope();
+                Vec::new()
+            }
             Key::Enter
             | Key::Esc
             | Key::Char(_)
@@ -532,6 +570,33 @@ impl App {
             | Key::End
             | Key::PageUp
             | Key::PageDown => Vec::new(),
+        }
+    }
+
+    fn filter_key(&mut self, key: Key) -> Vec<Effect> {
+        match key {
+            Key::Interrupt => vec![Effect::Quit],
+            Key::Esc => {
+                self.filter.clear();
+                self.scope.focus = Focus::List;
+                self.apply_scope();
+                Vec::new()
+            }
+            Key::Enter => {
+                self.scope.focus = Focus::List;
+                Vec::new()
+            }
+            Key::Backspace => {
+                self.filter.pop();
+                self.apply_scope();
+                Vec::new()
+            }
+            Key::Char(c) if !c.is_control() => {
+                self.filter.push(c);
+                self.apply_scope();
+                Vec::new()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -830,6 +895,7 @@ impl App {
     fn apply_scope(&mut self) {
         self.decisions = ordering::in_scope(&self.ordered, &self.scope.scope)
             .filter(|d| d.not_tracked.is_none())
+            .filter(|d| matches_filter(d, &self.filter))
             .cloned()
             .collect();
         self.keep_selection();
@@ -868,6 +934,30 @@ impl App {
         };
         self.copied = Some((item, outcome));
         vec![log]
+    }
+
+    /// `f` (or the command palette's "Focus live Job"): focuses the Kitty window
+    /// for the selected Work Item's Live Job, if it has one.
+    pub(super) fn focus_live_job(&mut self) -> Vec<Effect> {
+        let Some(item) = self.selected.as_ref() else {
+            return Vec::new();
+        };
+        let Some(check) = crate::handoff::live::most_telling(&self.job_checks, item)
+            .filter(|c| c.is_live())
+        else {
+            return Vec::new();
+        };
+        vec![Effect::FocusJobWindow {
+            session: check.job.session.clone(),
+            worktree: check.job.worktree.clone(),
+        }]
+    }
+
+    fn notice_received(&mut self, message: String) -> Vec<Effect> {
+        if let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut() {
+            sheet.notice = Some(message.clone());
+        }
+        vec![Effect::log(LogLevel::Warn, message)]
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -921,8 +1011,18 @@ impl App {
                         check.not_checked
                     ),
                 );
+                let mut effects = vec![log];
+                if let (Some(shown), Some(now)) = (&self.shown, self.now) {
+                    for (session, outcome) in crate::handoff::live::infer_outcomes(
+                        &check.checks,
+                        &shown.observation,
+                        now,
+                    ) {
+                        effects.push(Effect::RecordJobOutcome { session, outcome });
+                    }
+                }
                 self.job_checks = check.checks;
-                vec![log]
+                effects
             }
             Err(error) => vec![Effect::log(
                 LogLevel::Warn,
@@ -1350,4 +1450,29 @@ fn survey_log(id: SurveyId, observation: &Observation) -> Effect {
             incomplete.join("; ")
         ),
     )
+}
+
+/// Case-insensitive token-AND filter over repo, reference, title and Next Step.
+fn matches_filter(decision: &Decision, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let repo = decision
+        .item
+        .id
+        .repo()
+        .map_or_else(|| decision.item.id.owner().to_owned(), ToString::to_string);
+    let reference = decision.item.reference();
+    let step = decision
+        .next_step
+        .map(crate::domain::NextStep::label)
+        .unwrap_or("");
+    let haystack = format!(
+        "{repo} {reference} {repo}{reference} {} {step}",
+        decision.item.title
+    )
+    .to_lowercase();
+    q.split_whitespace()
+        .all(|tok| haystack.contains(&tok.to_lowercase()))
 }

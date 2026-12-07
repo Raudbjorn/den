@@ -18,7 +18,7 @@ use crate::{
         PathState, RegisteredWorktree, Remote, WindowCommand, WindowMode,
         workflows::{ClaudeDir, PluginsRead},
     },
-    jobs::{JobRecord, JobStoreError},
+    jobs::{JobOutcome, JobRecord, JobStoreError},
     start::GitDir,
     upstreams::UpstreamStoreError,
 };
@@ -365,11 +365,34 @@ pub struct LaunchError {
     pub detail: String,
 }
 
+/// One Kitty terminal window observed via `kitty @ ls`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KittyWindow {
+    pub id: u64,
+    pub title: String,
+    pub is_focused: bool,
+    pub cwd: Option<PathBuf>,
+    pub foreground_cmdlines: Vec<Vec<String>>,
+}
+
+/// Remote-control verbs for an already-running Kitty instance (fail-closed
+/// when `KITTY_LISTEN_ON` is unset).
+pub trait TerminalControl: Send + Sync {
+    fn list_windows(&self) -> Result<Vec<KittyWindow>, LaunchError>;
+    fn focus_window(&self, win_id: &str) -> Result<(), LaunchError>;
+    fn get_window_text(&self, win_id: &str) -> Result<String, LaunchError>;
+    fn send_text(&self, win_id: &str, text: &str) -> Result<(), LaunchError>;
+    fn close_window(&self, win_id: &str) -> Result<(), LaunchError>;
+}
+
 /// den's own record of the Jobs it launched (`crate::jobs`).
 pub trait JobStore: Send + Sync {
     fn load(&self) -> Result<Vec<JobRecord>, JobStoreError>;
     /// Adds one record; never removes any.
     fn record(&self, job: &JobRecord) -> Result<(), JobStoreError>;
+    /// Records `outcome` on the newest record matching `session` without an
+    /// outcome yet. Returns `Ok(false)` when no such record exists.
+    fn update_outcome(&self, session: &str, outcome: &JobOutcome) -> Result<bool, JobStoreError>;
 }
 
 /// den's own record of which forks target their Upstream (`crate::upstreams`).
@@ -407,4 +430,6 @@ pub struct Ports {
     pub jobs: Arc<dyn JobStore>,
     pub upstreams: Arc<dyn UpstreamStore>,
     pub clock: Arc<dyn Clock>,
+    /// Optional Kitty remote-control verbs; `None` outside Kitty remote control.
+    pub terminal_control: Option<Arc<dyn TerminalControl>>,
 }

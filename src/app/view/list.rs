@@ -104,6 +104,12 @@ fn empty_state(state: &State<'_>) -> EmptyState {
             detail: failure.to_string(),
         };
     }
+    if !state.filter.trim().is_empty() {
+        return EmptyState {
+            title: format!("No Work Items match \"{}\".", state.filter.trim()),
+            detail: "Press esc to clear the filter.".to_owned(),
+        };
+    }
     if let Some(narrowed) = scope::empty_in_scope(state) {
         return narrowed;
     }

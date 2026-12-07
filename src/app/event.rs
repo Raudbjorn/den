@@ -124,4 +124,9 @@ pub enum Event {
         item: WorkItemId,
         outcome: Result<(), String>,
     },
+    /// A notice produced by a port operation (such as Kitty remote control
+    /// when no matching window exists or `KITTY_LISTEN_ON` is unset).
+    Notice {
+        message: String,
+    },
 }

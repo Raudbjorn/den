@@ -659,12 +659,18 @@ fn changing_the_reviewers_after_editing_the_prompt_rebuilds_it_and_says_so() {
 
     edit_reviewers(&mut harness, "carol");
     let after = sheet(&harness);
-    assert_eq!(prompt(after), prompt_without_slack("carol"));
     assert!(
-        messages(after).contains("your edits to the prompt were replaced"),
+        prompt(after).ends_with(" Thanks!"),
+        "edited prompt is kept: {}",
+        prompt(after)
+    );
+    assert!(
+        messages(after).contains("your prompt edits were kept"),
         "{}",
         messages(after)
     );
+    press(&mut harness, Key::Char('R'));
+    assert_eq!(prompt(sheet(&harness)), prompt_without_slack("carol"));
 }
 
 #[test]
@@ -977,21 +983,25 @@ fn a_target_round_trip_discards_saved_prompt_edits_only_when_suggested_reviewers
             "alice, acme/backend"
         };
         assert_eq!(ready.reviewers.as_ref().unwrap().text, reviewers);
-        // Saved edits must not reintroduce reviewers the displayed plan removed.
-        let expected = if changed {
-            prompt_without_slack(reviewers)
-        } else {
-            edited
-        };
-        assert_eq!(prompt(ready), expected);
+        // Prompt edits are preserved even when suggested reviewers change; R resets.
+        assert_eq!(prompt(ready), edited);
         assert_eq!(
-            messages(ready).contains("your edits to the prompt were replaced"),
+            messages(ready).contains("your prompt edits were kept"),
             changed
         );
-        press(&mut harness, Key::Enter);
-        let plans = launch_plans(&harness);
-        assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].prompt, expected);
+        if changed {
+            press(&mut harness, Key::Char('R'));
+            assert_eq!(prompt(sheet(&harness)), prompt_without_slack(reviewers));
+            press(&mut harness, Key::Enter);
+            let plans = launch_plans(&harness);
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].prompt, prompt_without_slack(reviewers));
+        } else {
+            press(&mut harness, Key::Enter);
+            let plans = launch_plans(&harness);
+            assert_eq!(plans.len(), 1);
+            assert_eq!(plans[0].prompt, edited);
+        }
     }
 }
 
@@ -1204,6 +1214,7 @@ fn live_request_review_job(harness: &Harness, mode: Option<PermissionMode>) {
         session: SESSION_2.to_owned(),
         launched_at: now(),
         permission_mode: mode,
+        outcome: None,
     };
     harness.jobs.holding(job);
     harness.workspace.add_existing(WORKTREE_2);

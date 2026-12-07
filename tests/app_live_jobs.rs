@@ -16,17 +16,24 @@ use den::{
         },
     },
     config::Config,
-    domain::{NextStep, RepoId, WorkItemId},
-    handoff::{BranchStart, LaunchPlan, SessionStart, WindowCommand},
-    jobs::{JobRecord, JobSubject},
+    domain::{
+        NextStep, RepoId, SourceKind, SourceState, WorkItemId,
+        facts::{PullRequestState, ReviewVerdict},
+    },
+    handoff::{
+        BranchStart, JobCheck, LaunchPlan, SessionActivity, SessionStart, WindowCommand,
+        WorktreeState, live::infer_outcomes,
+    },
+    jobs::{JobOutcome, JobOutcomeKind, JobRecord, JobSubject},
     palette::OXIDE_TRUECOLOR,
+    ports::{KittyWindow, Ports, TerminalControl, perform},
     ui::{Theme, frame},
 };
 use raudbjorn_tui::profile::{ColorProfile, GlyphProfile, TerminalProfile};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use support::{
     build::{ME, ObservationBuilder, now, pr},
-    fakes::WorkspaceCall,
+    fakes::{FakeGitHub, FakeTerminalControl, WorkspaceCall, ports},
     ground_rules::{coding_rules, quoted},
     harness::Harness,
 };
@@ -60,6 +67,7 @@ fn job(n: u64) -> JobRecord {
         session: format!("app-pr{n}-address-review"),
         launched_at: now(),
         permission_mode: None,
+        outcome: None,
     }
 }
 
@@ -1275,4 +1283,338 @@ fn running_and_idle_live_jobs_are_teal_glyphs_of_their_own_before_the_title() {
         frame::buffer_text(&frame::render(&theme, &harness.view, cols, rows).expect("renders"));
     // The detail pane wraps the line; its start is on one row.
     assert!(text.contains("▸ Session running: a local claude"), "{text}");
+}
+
+// ---- JobOutcome inference and recording (format 6) ----
+
+#[test]
+fn infer_outcomes_handles_missing_unknown_merged_closed_needs_human_and_coverage() {
+    let ts = now();
+    let complete_obs = ObservationBuilder::new()
+        .owner("octo")
+        .repo("octo/app")
+        // PR 7: still open, with a review point needing a human decision.
+        .pull_request(
+            pr("octo/app", 7)
+                .author(ME)
+                .review_body(101, "reviewer", ReviewVerdict::Commented, support::build::NOW, true)
+                .comment(
+                    201,
+                    ME,
+                    support::build::NOW,
+                    "<!-- den:point 101.1 needs-decision -->\nPick A or B?",
+                ),
+        )
+        // PR 8: still open (no merge evidence).
+        .pull_request(pr("octo/app", 8).author(ME).changes_requested())
+        // PR 9: absent from open PRs, observed merged via member_states.
+        .member_state("octo/app", 9, PullRequestState::Merged { merged_at: Some(ts) })
+        // PR 10: absent from open PRs, no merge evidence -> closed.
+        .build();
+
+    let mut already_recorded = job(11);
+    already_recorded.outcome = Some(JobOutcome {
+        kind: JobOutcomeKind::Closed,
+        recorded_at: ts,
+        detail: None,
+    });
+
+    let checks = vec![
+        // Present + Idle + NeedsDecision -> NeedsHuman.
+        JobCheck {
+            job: job(7),
+            state: WorktreeState::Present,
+            activity: Some(SessionActivity::Idle),
+        },
+        // Missing + complete coverage + open PR (no merge evidence) -> Abandoned.
+        JobCheck {
+            job: job(8),
+            state: WorktreeState::Missing,
+            activity: None,
+        },
+        // Missing + complete coverage + absent from open PRs + merged -> Merged.
+        JobCheck {
+            job: job(9),
+            state: WorktreeState::Missing,
+            activity: None,
+        },
+        // Missing + complete coverage + absent from open PRs + no merge evidence -> Closed.
+        JobCheck {
+            job: job(10),
+            state: WorktreeState::Missing,
+            activity: None,
+        },
+        // Already has an outcome -> skipped.
+        JobCheck {
+            job: already_recorded,
+            state: WorktreeState::Missing,
+            activity: None,
+        },
+        // Unknown worktree state -> skipped (never guess).
+        JobCheck {
+            job: job(12),
+            state: WorktreeState::Unknown("git has the worktree locked".to_owned()),
+            activity: None,
+        },
+    ];
+
+    let inferred = infer_outcomes(&checks, &complete_obs, ts);
+    let kinds: Vec<(&str, JobOutcomeKind)> = inferred
+        .iter()
+        .map(|(session, outcome)| (session.as_str(), outcome.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("app-pr7-address-review", JobOutcomeKind::NeedsHuman),
+            ("app-pr8-address-review", JobOutcomeKind::Abandoned),
+            ("app-pr9-address-review", JobOutcomeKind::Merged),
+            ("app-pr10-address-review", JobOutcomeKind::Closed),
+        ]
+    );
+    assert!(inferred.iter().all(|(_, o)| o.recorded_at == ts));
+
+    // Incomplete PullRequests coverage -> never infer outcomes for Missing worktrees.
+    let incomplete_obs = ObservationBuilder::new()
+        .owner("octo")
+        .repo("octo/app")
+        .owner_coverage(
+            "octo",
+            SourceKind::PullRequests,
+            SourceState::Failed {
+                error: "timeout".to_owned(),
+            },
+        )
+        .build();
+    let missing_only = vec![
+        JobCheck {
+            job: job(8),
+            state: WorktreeState::Missing,
+            activity: None,
+        },
+        JobCheck {
+            job: job(10),
+            state: WorktreeState::Missing,
+            activity: None,
+        },
+    ];
+    assert!(infer_outcomes(&missing_only, &incomplete_obs, ts).is_empty());
+}
+
+#[test]
+fn jobs_checked_with_observation_emits_record_job_outcome_and_persists_it() {
+    let mut harness = harness_with(|h| {
+        // PR 8's worktree is missing while PR 8 is open under complete coverage.
+        h.jobs.holding(job(8));
+        // PR 9's worktree is unknown (locked) -> never gets an outcome.
+        live_job(h, 9);
+        h.workspace.flag_worktree(CLONE, &worktree(9), true, false);
+    });
+    // Refresh once an observation is shown: CheckJobs now runs with observation + now.
+    harness.answer(Ok(observation().build()));
+    let before = harness.effects.len();
+    press(&mut harness, Key::Char('r'));
+
+    let recorded_effects: Vec<(&str, JobOutcomeKind)> = harness.effects[before..]
+        .iter()
+        .filter_map(|e| match e {
+            Effect::RecordJobOutcome { session, outcome } => {
+                Some((session.as_str(), outcome.kind))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        recorded_effects,
+        vec![("app-pr8-address-review", JobOutcomeKind::Abandoned)]
+    );
+
+    let records = harness.jobs.records();
+    let pr8 = records
+        .iter()
+        .find(|r| r.session == "app-pr8-address-review");
+    assert_eq!(
+        pr8.and_then(|r| r.outcome.as_ref()).map(|o| o.kind),
+        Some(JobOutcomeKind::Abandoned)
+    );
+    let pr9 = records
+        .iter()
+        .find(|r| r.session == "app-pr9-address-review");
+    assert_eq!(pr9.and_then(|r| r.outcome.as_ref()), None);
+
+    // A second refresh does not re-emit RecordJobOutcome for the already-recorded Job.
+    harness.answer(Ok(observation().build()));
+    let before_second = harness.effects.len();
+    press(&mut harness, Key::Char('r'));
+    assert!(
+        !harness.effects[before_second..]
+            .iter()
+            .any(|e| matches!(e, Effect::RecordJobOutcome { .. })),
+        "already-recorded outcome must not be emitted again"
+    );
+}
+
+// ---- Kitty remote control (Step 9) ----
+
+#[test]
+fn focus_live_job_window_from_live_job_sheet_main_list_and_palette() {
+    let control = Arc::new(FakeTerminalControl::with_windows(vec![
+        KittyWindow {
+            id: 42,
+            title: "claude pr7".to_owned(),
+            is_focused: false,
+            cwd: Some(worktree(7).into()),
+            foreground_cmdlines: vec![vec!["claude".to_owned()]],
+        },
+        KittyWindow {
+            id: 99,
+            title: "other".to_owned(),
+            is_focused: true,
+            cwd: Some(PathBuf::from("/tmp/unrelated")),
+            foreground_cmdlines: vec![vec!["zsh".to_owned()]],
+        },
+    ]));
+    let mut harness = harness_with(|h| live_job(h, 7)).with_terminal_control(control.clone());
+    select(&mut harness, 7);
+
+    // 1. Inside SheetState::LiveJob, `w` focuses the matching Kitty window
+    // (while `f` stays "start fresh").
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::LiveJob);
+    let before = harness.effects.len();
+    press(&mut harness, Key::Char('w'));
+    assert!(
+        harness.effects[before..].iter().any(|e| matches!(
+            e,
+            Effect::FocusJobWindow { session, worktree: wt }
+                if session == SESSION_7 && wt == &PathBuf::from(worktree(7))
+        )),
+        "expected Effect::FocusJobWindow: {:?}",
+        &harness.effects[before..]
+    );
+    assert_eq!(control.focused(), vec!["42"]);
+
+    // 2. From the main list, `f` focuses the Live Job directly.
+    press(&mut harness, Key::Esc);
+    let before_main = harness.effects.len();
+    press(&mut harness, Key::Char('f'));
+    assert!(
+        harness.effects[before_main..].iter().any(|e| matches!(
+            e,
+            Effect::FocusJobWindow { session, worktree: wt }
+                if session == SESSION_7 && wt == &PathBuf::from(worktree(7))
+        )),
+        "expected Effect::FocusJobWindow from main list `f`"
+    );
+    assert_eq!(control.focused(), vec!["42", "42"]);
+
+    // 3. Matching via foreground_cmdlines when cwd is absent, triggered from
+    // the command palette (`:` -> "focus" -> Enter).
+    control.set_windows(vec![KittyWindow {
+        id: 77,
+        title: "claude session".to_owned(),
+        is_focused: false,
+        cwd: None,
+        foreground_cmdlines: vec![vec![
+            "claude".to_owned(),
+            "-n".to_owned(),
+            SESSION_7.to_owned(),
+        ]],
+    }]);
+    press(&mut harness, Key::Char(':'));
+    for ch in "focus".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    press(&mut harness, Key::Enter);
+    assert_eq!(control.focused(), vec!["42", "42", "77"]);
+}
+
+#[test]
+fn kitty_remote_control_fails_closed_on_missing_or_stale_window_and_unset_control() {
+    // 1. Stale/missing window id on FakeTerminalControl fails closed without sending text.
+    let control = Arc::new(FakeTerminalControl::with_windows(vec![KittyWindow {
+        id: 99,
+        title: "unrelated".to_owned(),
+        is_focused: true,
+        cwd: Some(PathBuf::from("/tmp/other")),
+        foreground_cmdlines: vec![vec!["bash".to_owned()]],
+    }]));
+    assert!(control.send_text("42", "hello").is_err());
+    assert!(control.focus_window("42").is_err());
+    assert!(control.sent_text().is_empty());
+    assert!(control.focused().is_empty());
+
+    // 2. Effect::SendJobText and Effect::FocusJobWindow fail closed with Event::Notice
+    // when no window matches, without touching unrelated window 99.
+    let test_ports = Ports {
+        terminal_control: Some(control.clone()),
+        ..ports(Arc::new(FakeGitHub::default()), now())
+    };
+    let send_missing = perform(
+        &Effect::SendJobText {
+            session: SESSION_7.to_owned(),
+            worktree: worktree(7).into(),
+            text: "do not deliver".to_owned(),
+        },
+        &test_ports,
+    );
+    assert!(
+        matches!(
+            send_missing.as_slice(),
+            [Event::Notice { message }] if message.contains("No open Kitty window")
+        ),
+        "{send_missing:?}"
+    );
+    assert!(control.sent_text().is_empty());
+
+    let focus_missing = perform(
+        &Effect::FocusJobWindow {
+            session: SESSION_7.to_owned(),
+            worktree: worktree(7).into(),
+        },
+        &test_ports,
+    );
+    assert!(
+        matches!(
+            focus_missing.as_slice(),
+            [Event::Notice { message }] if message.contains("No open Kitty window")
+        ),
+        "{focus_missing:?}"
+    );
+    assert!(control.focused().is_empty());
+
+    // 3. When a window matches, Effect::SendJobText sends to that exact window.
+    control.set_windows(vec![KittyWindow {
+        id: 42,
+        title: "pr7".to_owned(),
+        is_focused: false,
+        cwd: Some(worktree(7).into()),
+        foreground_cmdlines: Vec::new(),
+    }]);
+    let send_ok = perform(
+        &Effect::SendJobText {
+            session: SESSION_7.to_owned(),
+            worktree: worktree(7).into(),
+            text: "please check ci".to_owned(),
+        },
+        &test_ports,
+    );
+    assert!(send_ok.is_empty(), "{send_ok:?}");
+    assert_eq!(
+        control.sent_text(),
+        vec![("42".to_owned(), "please check ci".to_owned())]
+    );
+
+    // 4. When terminal_control is None (KITTY_LISTEN_ON unset), pressing `w` in
+    // SheetState::LiveJob produces Event::Notice surfaced on the launch sheet.
+    let mut harness = harness_with(|h| live_job(h, 7));
+    select(&mut harness, 7);
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::LiveJob);
+    press(&mut harness, Key::Char('w'));
+    assert!(
+        messages(sheet(&harness)).contains("Kitty remote control is unavailable"),
+        "{}",
+        messages(sheet(&harness))
+    );
 }

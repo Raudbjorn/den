@@ -136,6 +136,10 @@ pub(super) struct Sheet {
     /// The Claude directories the last inspection read (#41): the sheet
     /// checks whatever prompt it shows, edited or not, against them.
     pub workflows: Option<WorkflowDirs>,
+    /// Scroll offset for the prompt viewport when not editing.
+    pub prompt_scroll: usize,
+    /// Scroll offset for the command viewport.
+    pub command_scroll: usize,
 }
 
 /// A Linear Issue's Start or Implement sheet (#38).
@@ -318,6 +322,8 @@ impl App {
                 .then(|| ReviewersField::new(decision)),
             linear,
             workflows: None,
+            prompt_scroll: 0,
+            command_scroll: 0,
         };
         let effects = self.inspect_for(&mut sheet, "opened");
         self.overlay = Some(OverlayState::Launch(Box::new(sheet)));
@@ -591,6 +597,21 @@ impl App {
                 // Closed: nothing was or will be done by this sheet any more.
                 return Vec::new();
             }
+            (Key::PageDown, _) => {
+                sheet.prompt_scroll = sheet.prompt_scroll.saturating_add(1);
+                sheet.command_scroll = sheet.command_scroll.saturating_add(1);
+            }
+            (Key::PageUp, _) => {
+                sheet.prompt_scroll = sheet.prompt_scroll.saturating_sub(1);
+                sheet.command_scroll = sheet.command_scroll.saturating_sub(1);
+            }
+            (Key::Char('R'), SheetState::Ready { .. }) => {
+                sheet.edited_prompt = None;
+                if let Some(default) = sheet.default_prompt.as_deref() {
+                    sheet.prompt = PromptEditor::new(default);
+                    sheet.prompt_scroll = 0;
+                }
+            }
             (Key::Char('e') | Key::Tab, SheetState::Ready { .. }) => sheet.editing = true,
             (Key::Char('r'), SheetState::Ready { .. }) => match sheet.reviewers.as_mut() {
                 Some(field) => field.editing = true,
@@ -624,6 +645,12 @@ impl App {
                     settings,
                     &self.removed_env,
                 );
+            }
+            (Key::Char('w'), SheetState::LiveJob { check, .. }) => {
+                effects = vec![Effect::FocusJobWindow {
+                    session: check.job.session.clone(),
+                    worktree: check.job.worktree.clone(),
+                }];
             }
             (
                 Key::Char('f'),
@@ -773,8 +800,20 @@ impl App {
             let becoming_land =
                 shown.landing.is_none() && decision.next_step == Some(NextStep::Land);
             if becoming_land || !request.target.same(&shown.target.repo) {
+                if decision.next_step != Some(shown.next_step) {
+                    sheet.edited_prompt = None;
+                } else {
+                    let text = sheet.prompt.text();
+                    let default = sheet.default_prompt.as_deref().unwrap_or(&shown.prompt);
+                    sheet.edited_prompt = (text != default).then_some(text);
+                }
                 sheet.notice = Some(if becoming_land {
                     "Not launched: the Next Step is now Land. Check its workspace, members and prompt, then press Enter to launch".to_owned()
+                } else if sheet.edited_prompt.is_some() {
+                    format!(
+                        "Not launched: the Landing Group target changed from {} to {}; your prompt edits were kept — review against the updated plan, or press R to reset to default",
+                        shown.target.repo, request.target
+                    )
                 } else {
                     format!(
                         "Not launched: the Landing Group target changed from {} to {}. The prompt is rebuilt; check the updated sheet, then press Enter to launch",
@@ -782,7 +821,6 @@ impl App {
                     )
                 });
                 sheet.accepted_head = None;
-                sheet.edited_prompt = None;
                 sheet.fresh = None;
                 if becoming_land {
                     sheet.linear = None;
@@ -968,12 +1006,15 @@ impl App {
             return ask_again(sheet, plan, view, moved_from, &change);
         }
         let default = sheet.default_prompt.as_deref().unwrap_or(&shown.prompt);
-        if sheet.prompt.text() != default {
+        let text = sheet.prompt.text();
+        if text != default {
+            sheet.edited_prompt = Some(text);
             sheet.notice = Some(
-                "The reviewers changed, so den rebuilt the prompt from its template; your edits to the prompt were replaced".to_owned(),
+                "The reviewers changed; your prompt edits were kept — review them against the new reviewers, or press R to reset to default".to_owned(),
             );
+        } else {
+            sheet.edited_prompt = None;
         }
-        sheet.edited_prompt = None;
         show_plan(sheet, plan, view, moved_from);
         Vec::new()
     }
@@ -1408,9 +1449,9 @@ fn sync_reviewers(sheet: &mut Sheet, decision: Option<&Decision>) {
         Some(field) => {
             if field.follows_suggestions() {
                 // A target switch may still hold prompt edits for the old list.
-                if field.suggested != suggested && sheet.edited_prompt.take().is_some() {
+                if field.suggested != suggested && sheet.edited_prompt.is_some() {
                     sheet.notice = Some(
-                        "The reviewers changed, so den rebuilt the prompt from its template; your edits to the prompt were replaced".to_owned(),
+                        "The reviewers changed; your prompt edits were kept — review them against the new reviewers, or press R to reset to default".to_owned(),
                     );
                 }
                 field.editor = PromptEditor::new(&reviewers::spell_list(&suggested));
@@ -1489,13 +1530,15 @@ fn ask_again(
         .default_prompt
         .as_deref()
         .is_some_and(|default| sheet.prompt.text() != default);
-    let replaced = if edited {
-        "; your edits to the prompt were replaced"
+    let prompt_note = if edited {
+        sheet.edited_prompt = Some(sheet.prompt.text());
+        "; your prompt edits were kept — review against the updated plan, or press R to reset to default"
     } else {
+        sheet.edited_prompt = None;
         ""
     };
     sheet.notice = Some(format!(
-        "Not launched: {change} since the sheet showed it. den planned again{replaced}; check the sheet, then press Enter to launch"
+        "Not launched: {change} since the sheet showed it. den planned again{prompt_note}; check the sheet, then press Enter to launch"
     ));
     let log = Effect::log(
         LogLevel::Info,
@@ -1504,7 +1547,6 @@ fn ask_again(
             sheet.id.0, sheet.item
         ),
     );
-    sheet.edited_prompt = None;
     show_plan(sheet, plan, view, moved_from);
     vec![log]
 }
@@ -1521,6 +1563,8 @@ fn show_plan(
     sheet.next_step = Some(plan.next_step);
     sheet.prompt = PromptEditor::new(sheet.edited_prompt.as_deref().unwrap_or(&plan.prompt));
     sheet.default_prompt = Some(plan.prompt.clone());
+    sheet.prompt_scroll = 0;
+    sheet.command_scroll = 0;
     sheet.state = SheetState::Ready {
         plan: Box::new(plan),
         view,

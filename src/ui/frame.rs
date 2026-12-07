@@ -12,14 +12,14 @@ use super::{
     bear::{BearArt, EMPTY_BEAR_MAX_ROWS, EMPTY_BEAR_MIN_ROWS, Placement, SPLASH_BEAR_MAX_ROWS},
     detail, footer,
     glyphs::{self, Glyphs},
-    header, launch, list, sidebar, templates,
+    header, launch, list, sidebar, templates, text,
 };
 use crate::{
     app::{ViewModel, view_model::Overlay},
     layout::{Layout, MIN_COLS, MIN_ROWS},
     palette::OXIDE_TRUECOLOR,
 };
-use crepuscularity_tui::TemplateContext;
+use crepuscularity_tui::{TemplateContext, TemplateValue};
 use ratatui::{
     Frame, Terminal,
     backend::TestBackend,
@@ -42,6 +42,10 @@ const DETAIL_SHEET_MIN_UNCOVERED_COLS: u16 = 4;
 pub const LAUNCH_SHEET_MAX_COLS: u16 = 110;
 /// Columns left uncovered on each side of the launch sheet, at least.
 const LAUNCH_SHEET_MARGIN_COLS: u16 = 2;
+/// The command palette's width at most, in columns.
+const PALETTE_MAX_COLS: u16 = 64;
+/// The command palette's height at most, in rows.
+const PALETTE_MAX_ROWS: u16 = 14;
 /// Size of the chamfer on the detail plate's top-left corner, in cells.
 const CHAMFER_CELLS: u16 = 1;
 /// Columns between the header plate's left edge and the bear.
@@ -110,6 +114,7 @@ pub fn overlay_area(view: &ViewModel, area: Rect) -> Option<Rect> {
     view.overlay.as_ref().map(|overlay| match overlay {
         Overlay::DetailSheet => detail_sheet_area(body),
         Overlay::LaunchSheet(_) => launch_sheet_area(area),
+        Overlay::Palette(_) => palette_area(area),
     })
 }
 
@@ -118,6 +123,19 @@ fn launch_sheet_area(area: Rect) -> Rect {
     let cols = LAUNCH_SHEET_MAX_COLS.min(area.width.saturating_sub(2 * LAUNCH_SHEET_MARGIN_COLS));
     let rows = area.height.saturating_sub(FOOTER_ROWS);
     Rect::new(area.x + (area.width - cols) / 2, area.y, cols, rows)
+}
+
+/// The command palette: centred over the header and body (the footer shows its keys).
+fn palette_area(area: Rect) -> Rect {
+    let cols = PALETTE_MAX_COLS.min(area.width.saturating_sub(2 * LAUNCH_SHEET_MARGIN_COLS));
+    let usable_rows = area.height.saturating_sub(FOOTER_ROWS);
+    let rows = PALETTE_MAX_ROWS.min(usable_rows);
+    Rect::new(
+        area.x + area.width.saturating_sub(cols) / 2,
+        area.y + usable_rows.saturating_sub(rows) / 2,
+        cols,
+        rows,
+    )
 }
 
 /// The detail sheet: right-aligned over the body, full body height.
@@ -225,6 +243,7 @@ pub fn draw(
         match overlay {
             Overlay::DetailSheet => draw_detail_sheet(frame, theme, view, r.body)?,
             Overlay::LaunchSheet(sheet) => draw_launch_sheet(frame, theme, sheet, area)?,
+            Overlay::Palette(palette) => draw_palette(frame, theme, palette, area)?,
         }
     }
     Ok(())
@@ -331,6 +350,64 @@ fn draw_launch_sheet(
     draw_suture(frame, theme, left)?;
     draw_suture(frame, theme, right)?;
     launch::draw(frame, theme, sheet, plate)?;
+    draw_chamfer(frame, theme, plate)
+}
+
+/// The command palette: a centred sheet between two sutures, with the chamfer.
+fn draw_palette(
+    frame: &mut Frame,
+    theme: &Theme,
+    palette: &crate::app::view_model::PaletteView,
+    area: Rect,
+) -> Result<(), UiError> {
+    let sheet_area = palette_area(area);
+    frame.render_widget(Clear, sheet_area);
+    let [left, plate, right] = Split::horizontal([
+        Constraint::Length(SUTURE_COLS),
+        Constraint::Fill(1),
+        Constraint::Length(SUTURE_COLS),
+    ])
+    .areas(sheet_area);
+    draw_suture(frame, theme, left)?;
+    draw_suture(frame, theme, right)?;
+    let glyphs = glyphs::for_profile(theme.profile().glyphs);
+    let width = usize::from(plate.width.saturating_sub(4 + launch::LABEL_COLS)).max(1);
+    let max_lines = usize::from(plate.height.saturating_sub(3));
+    let mut rows: Vec<(String, String, text::LineStyle)> = Vec::new();
+    rows.push((
+        "COMMAND".to_owned(),
+        glyphs.fit(&format!(":{}{}", palette.query, glyphs.cursor), width),
+        text::LineStyle::InputActive,
+    ));
+    rows.push((String::new(), String::new(), text::LineStyle::Plain));
+    if palette.items.is_empty() {
+        rows.push((
+            String::new(),
+            "No matching commands".to_owned(),
+            text::LineStyle::Muted,
+        ));
+    } else {
+        for (i, item) in palette.items.iter().enumerate() {
+            let selected = i == palette.selected;
+            let mark = if selected { glyphs.tick } else { " " };
+            let label = format!("{mark} [{}]", item.shortcut);
+            let style = if selected {
+                text::LineStyle::Step
+            } else {
+                text::LineStyle::Plain
+            };
+            rows.push((label, glyphs.fit(&item.label, width), style));
+        }
+    }
+    let items = rows.into_iter().take(max_lines).map(|(label, line_text, style)| {
+        let mut ctx = text::line_context(&line_text, style);
+        ctx.set("label", label);
+        ctx
+    });
+    let mut ctx = TemplateContext::default();
+    ctx.set("sheet_label", "C O M M A N D   P A L E T T E")
+        .set("lines", TemplateValue::List(items.collect()));
+    theme.draw(frame, templates::LAUNCH_SHEET, &ctx, plate)?;
     draw_chamfer(frame, theme, plate)
 }
 

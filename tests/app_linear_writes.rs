@@ -863,6 +863,7 @@ fn no_new_work_repos_keeps_an_existing_linear_job_reopenable() {
         session: "api-team-7-implement".to_owned(),
         launched_at: support::build::now(),
         permission_mode: None,
+        outcome: None,
     };
     harness.jobs.holding(job.clone());
     harness.workspace.add_existing(&worktree);

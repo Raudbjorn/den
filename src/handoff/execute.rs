@@ -252,6 +252,7 @@ fn run(
         session: plan.session.clone(),
         launched_at: now,
         permission_mode: plan.permission_mode,
+        outcome: None,
     };
     if let Err(e) = jobs.record(&job) {
         return failed(LaunchStep::RecordJob, e.to_string());

@@ -182,6 +182,7 @@ fn reopening_a_live_job_removes_the_same_variables() {
             session: SESSION.to_owned(),
             launched_at: now(),
             permission_mode: None,
+            outcome: None,
         });
         h.workspace.add_existing(WORKTREE);
         h.workspace

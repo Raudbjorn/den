@@ -36,11 +36,11 @@ use den::{
     github::{GhSource, graphql::GhCli},
     handoff::prompts,
     jobs::FileJobStore,
-    launcher::{KittyLauncher, LaunchEnvironment},
+    launcher::{KittyControl, KittyLauncher, LaunchEnvironment},
     linear::{LinearApi, write::LinearWrites},
     logging::{self, LoggingError},
     paths::{Paths, PathsError},
-    ports::{Ports, SystemClock, UpstreamStore, WorkspaceError},
+    ports::{Ports, SystemClock, TerminalControl, UpstreamStore, WorkspaceError},
     runtime::{self, Flow, Worker},
     start::{self, StartArg},
     terminal::{SIGNAL_EXIT_STATUS_BASE, TerminalSession},
@@ -484,6 +484,8 @@ fn run(args: &[String]) -> Result<(), DenError> {
         jobs: Arc::new(FileJobStore::in_state_dir(&paths.state_dir)),
         upstreams: Arc::new(upstream_store),
         clock: Arc::new(SystemClock),
+        terminal_control: KittyControl::from_env()
+            .map(|c| Arc::new(c) as Arc<dyn TerminalControl>),
     };
     match mode {
         Mode::Interactive(arg) => {

@@ -343,6 +343,7 @@ fn reopening_a_review_job_recorded_without_a_mode_in_a_linear_workflow_asks_firs
             session: "api-pr5-review".to_owned(),
             launched_at: now(),
             permission_mode: None,
+            outcome: None,
         });
         harness.workspace.add_existing(WORKTREE_5);
         harness

@@ -195,6 +195,10 @@ fn decide(ctx: &Context<'_>, pr: &PullRequest) -> Decision {
         &ctx.viewers.github.login,
         ctx.legacy_marker_prefixes(),
     );
+    let has_needs_decision = points
+        .points
+        .iter()
+        .any(|p| p.state == PointState::NeedsDecision);
     let decisions_only = only_decisions_hold(&address_review, &points);
     let address_review = with_points(address_review, &points);
     let mut review_blockers = review_blockers;
@@ -207,6 +211,7 @@ fn decide(ctx: &Context<'_>, pr: &PullRequest) -> Decision {
     let with_reviewers = move |mut decision: Decision| {
         decision.suggested_reviewers = suggested_reviewers;
         decision.suggested_reviewers_unread = suggested_reviewers_unread;
+        decision.has_needs_decision = has_needs_decision;
         decision
     };
     let screenshots = add_screenshots(ctx, pr);

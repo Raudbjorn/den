@@ -1007,3 +1007,147 @@ fn a_job_on_a_pr_whose_author_den_cannot_tell_starts_with_user_settings_only() {
         SettingSources::UserOnly
     );
 }
+
+#[test]
+fn editing_the_prompt_survives_ask_again_and_shift_r_resets_to_default() {
+    let mut harness = started(launch_config(&[]), observation().build());
+    with_upstream_clone(&harness);
+
+    // Start a refresh that will land while the launch sheet is open and change
+    // PR #7's Next Step from Address review to Fix CI.
+    let survey = harness.key(Key::Char('r'));
+    harness.answer(Ok(ObservationBuilder::new()
+        .owner("octo")
+        .owner("other")
+        .repo("octo/app")
+        .pull_request(pr("octo/app", 7).author(ME).failing_required("build"))
+        .build()));
+
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::Ready);
+    assert_eq!(sheet(&harness).next_step, "Address review");
+
+    // Edit the prompt in place.
+    press(&mut harness, Key::Char('e'));
+    for ch in " keep this note".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    press(&mut harness, Key::Esc);
+    let Some(prompt_field) = sheet(&harness).prompt.as_ref() else {
+        assert!(sheet(&harness).prompt.is_some());
+        return;
+    };
+    let edited = prompt_field.text.clone();
+    assert!(edited.ends_with(" keep this note"), "{edited}");
+
+    // PageDown / PageUp adjust launch-sheet scroll offsets when not editing.
+    press(&mut harness, Key::PageDown);
+    assert_eq!(sheet(&harness).prompt_scroll, 1);
+    assert_eq!(sheet(&harness).command_scroll, 1);
+    press(&mut harness, Key::PageUp);
+    assert_eq!(sheet(&harness).prompt_scroll, 0);
+    assert_eq!(sheet(&harness).command_scroll, 0);
+
+    // Land the in-flight survey so the PR's Next Step is now Fix CI.
+    for effect in &survey {
+        harness.perform(effect);
+    }
+
+    // Enter triggers ask_again: nothing launches yet, and the edited prompt is kept.
+    press(&mut harness, Key::Enter);
+    assert!(launch_plans(&harness).is_empty());
+    let asked = sheet(&harness).clone();
+    assert_eq!(asked.next_step, "Fix CI");
+    assert_eq!(
+        asked.prompt.as_ref().map(|p| p.text.as_str()),
+        Some(edited.as_str())
+    );
+    assert!(
+        messages(&asked).contains(
+            "your prompt edits were kept — review against the updated plan, or press R to reset to default"
+        ),
+        "{}",
+        messages(&asked)
+    );
+
+    // Pressing R explicitly resets the prompt to the updated plan's default.
+    press(&mut harness, Key::Char('R'));
+    let reset_prompt = sheet(&harness)
+        .prompt
+        .as_ref()
+        .map(|p| p.text.as_str())
+        .unwrap_or_default();
+    assert!(
+        reset_prompt.starts_with("/diagnosing-bugs"),
+        "expected updated Fix CI default prompt, got {reset_prompt:?}"
+    );
+    assert_ne!(reset_prompt, edited);
+}
+
+#[test]
+fn command_palette_opens_filters_and_dispatches_the_chosen_command() {
+    let mut harness = started(launch_config(&[]), observation().build());
+    with_upstream_clone(&harness);
+
+    // `:` opens the palette with all commands.
+    press(&mut harness, Key::Char(':'));
+    let initial_count = match &harness.view.overlay {
+        Some(Overlay::Palette(palette)) => {
+            assert_eq!(palette.query, "");
+            assert_eq!(palette.selected, 0);
+            palette.items.len()
+        }
+        other => {
+            assert!(matches!(other, Some(Overlay::Palette(_))), "{other:?}");
+            return;
+        }
+    };
+    assert!(initial_count >= 6);
+
+    // Esc closes the palette.
+    press(&mut harness, Key::Esc);
+    assert!(harness.view.overlay.is_none());
+
+    // `?` also opens the palette; typing narrows items and Enter dispatches Launch Job.
+    press(&mut harness, Key::Char('?'));
+    for ch in "launch".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    match &harness.view.overlay {
+        Some(Overlay::Palette(palette)) => {
+            assert_eq!(palette.query, "launch");
+            assert_eq!(palette.items.len(), 1);
+            assert_eq!(palette.items[0].label, "Launch Job");
+            assert_eq!(palette.items[0].shortcut, "c");
+        }
+        other => {
+            assert!(matches!(other, Some(Overlay::Palette(_))), "{other:?}");
+            return;
+        }
+    }
+    press(&mut harness, Key::Enter);
+    assert!(
+        matches!(harness.view.overlay, Some(Overlay::LaunchSheet(_))),
+        "{:?}",
+        harness.view.overlay
+    );
+
+    // Close launch sheet, open palette, filter to Filter, and dispatch.
+    press(&mut harness, Key::Esc);
+    press(&mut harness, Key::Char(':'));
+    for ch in "filter".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    press(&mut harness, Key::Enter);
+    assert!(harness.view.overlay.is_none());
+    assert!(harness.view.header.filter_active);
+    press(&mut harness, Key::Esc);
+
+    // Dispatch Quit via palette.
+    press(&mut harness, Key::Char(':'));
+    for ch in "quit".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    let effects = harness.key(Key::Enter);
+    assert!(effects.contains(&Effect::Quit), "{effects:?}");
+}

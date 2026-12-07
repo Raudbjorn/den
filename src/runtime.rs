@@ -83,9 +83,10 @@ pub enum LaneKind {
 /// itself. No wildcard: a new Effect must choose.
 pub fn lane_of(effect: &Effect) -> Option<LaneKind> {
     match effect {
-        Effect::LoadCache | Effect::StoreCache { .. } | Effect::StoreUpstreams { .. } => {
-            Some(LaneKind::Store)
-        }
+        Effect::LoadCache
+        | Effect::StoreCache { .. }
+        | Effect::StoreUpstreams { .. }
+        | Effect::RecordJobOutcome { .. } => Some(LaneKind::Store),
         Effect::SurveyLinear { .. } => Some(LaneKind::Linear),
         Effect::Survey { .. }
         | Effect::ReadMemberStates { .. }
@@ -96,6 +97,8 @@ pub fn lane_of(effect: &Effect) -> Option<LaneKind> {
         | Effect::AssignLinearIssue { .. }
         | Effect::MoveLinearIssue { .. }
         | Effect::Reopen { .. }
+        | Effect::FocusJobWindow { .. }
+        | Effect::SendJobText { .. }
         | Effect::CopyToClipboard { .. } => Some(LaneKind::Remote),
         Effect::Quit | Effect::Log(_) => None,
     }
@@ -353,6 +356,17 @@ mod tests {
         assert_eq!(
             lane_of(&Effect::StoreUpstreams {
                 upstreams: Default::default()
+            }),
+            Some(LaneKind::Store)
+        );
+        assert_eq!(
+            lane_of(&Effect::RecordJobOutcome {
+                session: "s".to_owned(),
+                outcome: crate::jobs::JobOutcome {
+                    kind: crate::jobs::JobOutcomeKind::Abandoned,
+                    recorded_at: Timestamp::UNIX_EPOCH,
+                    detail: None,
+                },
             }),
             Some(LaneKind::Store)
         );

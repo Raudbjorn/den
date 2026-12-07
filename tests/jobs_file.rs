@@ -17,8 +17,8 @@ use den::{
     domain::{LinearIssueId, NextStep, RepoId, WorkItemId, facts::PullRequestRef},
     handoff::PermissionMode,
     jobs::{
-        FileJobStore, JOBS_FILE, JOBS_FORMAT, JobRecord, JobStoreError, JobSubject, LandedMember,
-        LandingGroupSubject, MAX_JOBS_BYTES,
+        FileJobStore, JOBS_FILE, JOBS_FORMAT, JobOutcome, JobOutcomeKind, JobRecord,
+        JobStoreError, JobSubject, LandedMember, LandingGroupSubject, MAX_JOBS_BYTES,
     },
     ports::JobStore,
 };
@@ -384,6 +384,7 @@ fn linear_record() -> JobRecord {
         session: "api-team-8-start".to_owned(),
         launched_at: jiff::Timestamp::UNIX_EPOCH,
         permission_mode: None,
+        outcome: None,
     }
 }
 
@@ -402,7 +403,7 @@ fn format_4_subjects_survive_appending_the_other_linear_job_kind() {
         store.record(&added).unwrap();
         assert_eq!(store.load().unwrap(), [earlier, added]);
         // Both branches wrote format 4; the combined schema needs its own version.
-        assert_eq!(format_of(&store), 5);
+        assert_eq!(format_of(&store), u64::from(JOBS_FORMAT));
     }
 }
 
@@ -547,6 +548,7 @@ fn land_record() -> JobRecord {
         session: "acme-team-1-land".to_owned(),
         launched_at: jiff::Timestamp::UNIX_EPOCH,
         permission_mode: Some(PermissionMode::ApprovalRequired),
+        outcome: None,
     }
 }
 
@@ -629,5 +631,119 @@ fn store_record() -> JobRecord {
         session: "app-feature-x-open-pr".to_owned(),
         launched_at: jiff::Timestamp::UNIX_EPOCH,
         permission_mode: None,
+        outcome: None,
     }
+}
+
+/// Format 5 is the format before `outcome` (format 6).
+const FORMAT_WITHOUT_OUTCOME: u64 = 5;
+
+#[test]
+fn a_format_5_file_loads_with_no_outcome_and_appending_writes_format_6()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let store = FileJobStore::in_state_dir(temp.path());
+    let earlier = store_record();
+    let earlier_json = serde_json::to_value(&earlier)?;
+    assert!(earlier_json.get("outcome").is_none(), "{earlier_json}");
+    let body = serde_json::json!({
+        "format": FORMAT_WITHOUT_OUTCOME,
+        "jobs": [earlier_json],
+    });
+    fs::write(store.path(), serde_json::to_vec(&body)?)?;
+
+    let loaded = store.load()?;
+    assert_eq!(loaded, std::slice::from_ref(&earlier));
+    assert_eq!(loaded[0].outcome, None);
+
+    let added = linear_record();
+    store.record(&added)?;
+    assert_eq!(format_of(&store), 6);
+    assert_eq!(format_of(&store), u64::from(JOBS_FORMAT));
+    assert_eq!(store.load()?, vec![earlier, added]);
+    Ok(())
+}
+
+#[test]
+fn update_outcome_records_once_on_the_newest_open_record_and_upgrades_format_5_to_6()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let store = FileJobStore::in_state_dir(temp.path());
+    let earlier_time: jiff::Timestamp = "2026-11-19T12:00:00Z".parse()?;
+    let newer_time: jiff::Timestamp = "2026-11-19T13:00:00Z".parse()?;
+    let older = JobRecord {
+        launched_at: earlier_time,
+        ..store_record()
+    };
+    let newer = JobRecord {
+        launched_at: newer_time,
+        ..store_record()
+    };
+    let other = linear_record();
+    let body = serde_json::json!({
+        "format": FORMAT_WITHOUT_OUTCOME,
+        "jobs": [&older, &newer, &other],
+    });
+    fs::write(store.path(), serde_json::to_vec(&body)?)?;
+
+    let outcome = JobOutcome {
+        kind: JobOutcomeKind::NeedsHuman,
+        recorded_at: newer_time,
+        detail: Some("idle with review points needing a decision".to_owned()),
+    };
+    assert!(store.update_outcome(&newer.session, &outcome)?);
+    assert_eq!(format_of(&store), 6);
+
+    let parsed: serde_json::Value = serde_json::from_slice(&fs::read(store.path())?)?;
+    assert_eq!(parsed["jobs"][1]["outcome"]["kind"], "needs_human");
+    assert!(parsed["jobs"][0].get("outcome").is_none());
+
+    let records = store.load()?;
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0], older);
+    assert_eq!(records[1].outcome, Some(outcome.clone()));
+    assert_eq!(records[2], other);
+
+    // Updating a missing session returns Ok(false).
+    assert!(!store.update_outcome("no-such-session", &outcome)?);
+
+    // Updating an already-terminal single-record session returns Ok(false).
+    let single_dir = tempfile::tempdir()?;
+    let single = FileJobStore::in_state_dir(single_dir.path());
+    single.record(&other)?;
+    assert!(single.update_outcome(&other.session, &outcome)?);
+    assert!(!single.update_outcome(&other.session, &outcome)?);
+    Ok(())
+}
+
+#[test]
+fn a_format_7_file_is_refused_as_newer_and_kept_by_load_and_update_outcome()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let store = FileJobStore::in_state_dir(temp.path());
+    let rec = store_record();
+    let body = serde_json::json!({
+        "format": 7,
+        "jobs": [&rec],
+    });
+    let before = serde_json::to_vec(&body)?;
+    fs::write(store.path(), &before)?;
+
+    let load_err = store.load();
+    assert!(
+        matches!(load_err, Err(JobStoreError::Newer { found: 7, .. })),
+        "{load_err:?}"
+    );
+    let outcome = JobOutcome {
+        kind: JobOutcomeKind::Abandoned,
+        recorded_at: jiff::Timestamp::UNIX_EPOCH,
+        detail: None,
+    };
+    let update_err = store.update_outcome(&rec.session, &outcome);
+    assert!(
+        matches!(update_err, Err(JobStoreError::Newer { found: 7, .. })),
+        "{update_err:?}"
+    );
+    assert_eq!(fs::read(store.path())?, before);
+    Ok(())
 }

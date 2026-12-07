@@ -478,3 +478,75 @@ fn an_empty_narrowed_scope_does_not_rule_out_other_scopes_when_coverage_is_incom
     );
     assert!(empty.detail.contains("incomplete"), "{empty:?}");
 }
+
+#[test]
+fn slash_filter_narrows_the_list_and_esc_restores_the_full_scope() {
+    let mut harness = started(
+        ObservationBuilder::new()
+            .owner("octo")
+            .owner("beta")
+            .repo("octo/app")
+            .repo("octo/lib")
+            .pull_request(
+                pr("octo/app", 1)
+                    .author(ME)
+                    .failing_required("ci")
+                    .title("Fix login timeout"),
+            )
+            .pull_request(pr("octo/app", 2).draft().author(ME).title("Refactor cache"))
+            .pull_request(
+                pr("octo/lib", 3)
+                    .draft()
+                    .author(ME)
+                    .title("Fix parser panic"),
+            )
+            .build(),
+    );
+    assert_eq!(references(&harness).len(), 3);
+    assert!(!harness.view.header.filter_active);
+    assert_eq!(harness.view.header.filter, "");
+
+    // `/` activates filter input; typing narrows rows live (token-AND, case-insensitive).
+    harness.key(Key::Char('/'));
+    assert!(harness.view.header.filter_active);
+    for ch in "fix".chars() {
+        harness.key(Key::Char(ch));
+    }
+    assert_eq!(harness.view.header.filter, "fix");
+    assert_eq!(references(&harness), ["octo/app#1", "octo/lib#3"]);
+
+    // Multi-token AND filters across repo and title/step.
+    for ch in " lib".chars() {
+        harness.key(Key::Char(ch));
+    }
+    assert_eq!(references(&harness), ["octo/lib#3"]);
+
+    // Backspace widens back to previous token.
+    for _ in 0..4 {
+        harness.key(Key::Backspace);
+    }
+    assert_eq!(harness.view.header.filter, "fix");
+    assert_eq!(references(&harness), ["octo/app#1", "octo/lib#3"]);
+
+    // Enter leaves filter input while keeping the filter applied.
+    harness.key(Key::Enter);
+    assert!(!harness.view.header.filter_active);
+    assert_eq!(harness.view.header.filter, "fix");
+    assert_eq!(references(&harness), ["octo/app#1", "octo/lib#3"]);
+
+    // Esc in the list clears the filter and restores the full scope.
+    harness.key(Key::Esc);
+    assert_eq!(harness.view.header.filter, "");
+    assert_eq!(references(&harness).len(), 3);
+
+    // Esc while actively typing clears the filter and returns to the list.
+    harness.key(Key::Char('/'));
+    for ch in "cache".chars() {
+        harness.key(Key::Char(ch));
+    }
+    assert_eq!(references(&harness), ["octo/app#2"]);
+    harness.key(Key::Esc);
+    assert!(!harness.view.header.filter_active);
+    assert_eq!(harness.view.header.filter, "");
+    assert_eq!(references(&harness).len(), 3);
+}

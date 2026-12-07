@@ -1183,3 +1183,118 @@ fn the_detail_draws_review_points_and_the_key_bar_offers_m() {
         }
     }
 }
+
+#[test]
+fn launch_sheet_raised_viewports_scroll_and_render_cleanly_at_80_by_24() {
+    use den::app::view_model::{LaunchSheet, LaunchStatus, Overlay, PromptField};
+    use den::ui::launch::{COMMAND_MAX_ROWS, PROMPT_MAX_ROWS};
+
+    assert_eq!(PROMPT_MAX_ROWS, 12);
+    assert_eq!(COMMAND_MAX_ROWS, 8);
+
+    let prompt_lines: Vec<String> = (1..=16).map(|n| format!("prompt-line-{n:02}")).collect();
+    let command_words: Vec<String> = (1..=14)
+        .map(|n| format!("cmdword-{n:02}-{}", "x".repeat(48)))
+        .collect();
+    let mut view = surveyed_harness(MINIMUM_SIZE).view;
+    view.overlay = Some(Overlay::LaunchSheet(Box::new(LaunchSheet {
+        label: "L A U N C H   J O B".to_owned(),
+        reference: "octo/one#1".to_owned(),
+        title: "Long prompt and command".to_owned(),
+        next_step: "Address review".to_owned(),
+        status: LaunchStatus::Ready,
+        headline: "Ready".to_owned(),
+        fields: Vec::new(),
+        reviewers: None,
+        prompt: Some(PromptField {
+            text: prompt_lines.join("\n"),
+            cursor: 0,
+            editing: false,
+        }),
+        linear_writes: Vec::new(),
+        command: Some(command_words.join(" ")),
+        messages: Vec::new(),
+        prompt_scroll: 0,
+        command_scroll: 0,
+    })));
+
+    for (cols, rows) in [MINIMUM_SIZE, DESIGN_SIZE] {
+        for glyphs in [GlyphProfile::Unicode, GlyphProfile::Ascii] {
+            let theme_res = Theme::new(TerminalProfile::new(ColorProfile::Mono, glyphs));
+            assert!(theme_res.is_ok(), "{:?}", theme_res.as_ref().err());
+            let Ok(theme) = theme_res else { return };
+            let buf_res = frame::render(&theme, &view, cols, rows);
+            assert!(buf_res.is_ok(), "{buf_res:?}");
+            let Ok(buffer) = buf_res else { return };
+            let text = frame::buffer_text(&buffer);
+            assert!(
+                text.contains("prompt-line-01"),
+                "{cols}x{rows} {glyphs:?}\n{text}"
+            );
+            assert!(text.contains("[+"), "{cols}x{rows} {glyphs:?}\n{text}");
+            if glyphs == GlyphProfile::Ascii {
+                assert!(!text.contains('?'), "{cols}x{rows}\n{text}");
+            }
+        }
+    }
+
+    // Scrolling advances the prompt viewport cleanly.
+    if let Some(Overlay::LaunchSheet(sheet)) = &mut view.overlay {
+        sheet.prompt_scroll = 4;
+    }
+    let theme_res = Theme::new(TerminalProfile::new(
+        ColorProfile::Mono,
+        GlyphProfile::Ascii,
+    ));
+    assert!(theme_res.is_ok(), "{:?}", theme_res.as_ref().err());
+    let Ok(theme) = theme_res else { return };
+    let buf_res = frame::render(&theme, &view, DESIGN_SIZE.0, DESIGN_SIZE.1);
+    assert!(buf_res.is_ok(), "{buf_res:?}");
+    let Ok(buffer) = buf_res else { return };
+    let scrolled = frame::buffer_text(&buffer);
+    assert!(scrolled.contains("prompt-line-05"), "{scrolled}");
+    assert!(scrolled.contains("prompt-line-16"), "{scrolled}");
+    assert!(!scrolled.contains("prompt-line-01"), "{scrolled}");
+}
+
+#[test]
+fn header_renders_active_filter_and_palette_overlay_renders_in_unicode_and_ascii() {
+    let mut harness = surveyed_harness(MINIMUM_SIZE);
+    harness.key(Key::Char('/'));
+    for ch in "fix".chars() {
+        harness.key(Key::Char(ch));
+    }
+    for glyphs in [GlyphProfile::Unicode, GlyphProfile::Ascii] {
+        let theme_res = Theme::new(TerminalProfile::new(ColorProfile::Mono, glyphs));
+        assert!(theme_res.is_ok(), "{:?}", theme_res.as_ref().err());
+        let Ok(theme) = theme_res else { return };
+        let buf_res = frame::render(&theme, &harness.view, MINIMUM_SIZE.0, MINIMUM_SIZE.1);
+        assert!(buf_res.is_ok(), "{buf_res:?}");
+        let Ok(buffer) = buf_res else { return };
+        let text = frame::buffer_text(&buffer);
+        assert!(text.contains("/fix"), "{glyphs:?}\n{text}");
+        if glyphs == GlyphProfile::Ascii {
+            assert!(!text.contains('?'), "{text}");
+        }
+    }
+
+    harness.key(Key::Esc);
+    harness.key(Key::Char(':'));
+    for glyphs in [GlyphProfile::Unicode, GlyphProfile::Ascii] {
+        let theme_res = Theme::new(TerminalProfile::new(ColorProfile::Mono, glyphs));
+        assert!(theme_res.is_ok(), "{:?}", theme_res.as_ref().err());
+        let Ok(theme) = theme_res else { return };
+        let buf_res = frame::render(&theme, &harness.view, MINIMUM_SIZE.0, MINIMUM_SIZE.1);
+        assert!(buf_res.is_ok(), "{buf_res:?}");
+        let Ok(buffer) = buf_res else { return };
+        let text = frame::buffer_text(&buffer);
+        assert!(
+            text.contains("C O M M A N D   P A L E T T E"),
+            "{glyphs:?}\n{text}"
+        );
+        assert!(text.contains("Launch Job"), "{glyphs:?}\n{text}");
+        if glyphs == GlyphProfile::Ascii {
+            assert!(!text.contains('?'), "{text}");
+        }
+    }
+}

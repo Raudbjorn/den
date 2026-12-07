@@ -51,6 +51,10 @@ pub struct Header {
     /// Coverage per Repo, in survey order, for the sidebar (#9) to show beside
     /// each Repo; the header's `coverage` summarises it.
     pub repos: Vec<RepoCoverage>,
+    /// The active list filter query (empty when no filter is applied).
+    pub filter: String,
+    /// True while typing into the `/` filter input.
+    pub filter_active: bool,
 }
 
 /// How completely one Repo was read. Meaning is carried by `complete` and the
@@ -340,6 +344,23 @@ pub enum Overlay {
     /// The Mark for release sheet (#38) is drawn as one too, with no prompt
     /// or command.
     LaunchSheet(Box<LaunchSheet>),
+    /// The command palette (`:` or `?`): filterable list of actions.
+    Palette(PaletteView),
+}
+
+/// The command palette overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteView {
+    pub query: String,
+    pub items: Vec<PaletteItem>,
+    pub selected: usize,
+}
+
+/// One command shown in the command palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteItem {
+    pub label: String,
+    pub shortcut: String,
 }
 
 /// The launch sheet. Every colour-coded meaning (`Tone`) is also in the text.
@@ -369,6 +390,10 @@ pub struct LaunchSheet {
     pub command: Option<String>,
     /// Refusal reasons, what a launch did, notices.
     pub messages: Vec<SheetMessage>,
+    /// Scroll offset for the prompt viewport when not editing.
+    pub prompt_scroll: usize,
+    /// Scroll offset for the command viewport.
+    pub command_scroll: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

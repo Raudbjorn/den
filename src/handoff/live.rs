@@ -33,10 +33,17 @@ use super::{
     names,
 };
 use crate::{
-    domain::{LinearWorkflowPolicy, WorkItemId},
-    jobs::JobRecord,
+    decide::points::{PointState, review_points},
+    domain::{
+        LinearSourceKind, LinearWorkflowPolicy, Observation, RepoId, Source, SourceKind,
+        WorkItemId,
+        facts::{LinkedPrState, PullRequestState},
+        ids::same_login,
+    },
+    jobs::{JobOutcome, JobOutcomeKind, JobRecord, JobSubject},
     ports::{Launcher, Workspace},
 };
+use jiff::Timestamp;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -290,6 +297,220 @@ pub fn most_telling<'a>(checks: &'a [JobCheck], item: &WorkItemId) -> Option<&'a
         .find(|c| c.is_live())
         .or_else(|| mine().find(|c| matches!(c.state, WorktreeState::Unknown(_))))
         .or_else(|| mine().next())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservedPrState {
+    Merged,
+    Closed,
+    Open,
+}
+
+fn observed_pr_state(
+    observation: &Observation,
+    repo: &RepoId,
+    number: u64,
+) -> Option<ObservedPrState> {
+    if let Some(member) = observation
+        .member_states
+        .iter()
+        .find(|m| m.pr.repo.same(repo) && m.pr.number == number)
+    {
+        return Some(match member.state {
+            PullRequestState::Merged { .. } => ObservedPrState::Merged,
+            PullRequestState::Closed => ObservedPrState::Closed,
+            PullRequestState::Open => ObservedPrState::Open,
+        });
+    }
+    let mut linked_state = None;
+    for issue in &observation.issues {
+        for link in &issue.linked_prs {
+            if link.repo.same(repo) && link.number == number {
+                match link.state {
+                    LinkedPrState::Merged => return Some(ObservedPrState::Merged),
+                    LinkedPrState::Closed => linked_state = Some(ObservedPrState::Closed),
+                    LinkedPrState::Open => {
+                        linked_state.get_or_insert(ObservedPrState::Open);
+                    }
+                }
+            }
+        }
+    }
+    linked_state
+}
+
+fn linear_assigned_complete(observation: &Observation, owner: &str) -> bool {
+    observation.coverage.entries().iter().any(|entry| {
+        matches!(
+            &entry.source,
+            Source::Owner {
+                owner: entry_owner,
+                kind: SourceKind::Linear(LinearSourceKind::AssignedIssues),
+            } if same_login(entry_owner, owner) && entry.state.is_complete()
+        )
+    })
+}
+
+/// Infers terminal or human-attention Job outcomes strictly from observed
+/// facts and coverage (ADR-0013). Never guesses on unknown worktree state or
+/// incomplete coverage, and skips Jobs that already carry an outcome.
+pub fn infer_outcomes(
+    checks: &[JobCheck],
+    observation: &Observation,
+    now: Timestamp,
+) -> Vec<(String, JobOutcome)> {
+    let mut outcomes = Vec::new();
+    for check in checks {
+        if check.job.outcome.is_some() || matches!(check.state, WorktreeState::Unknown(_)) {
+            continue;
+        }
+        let outcome = match (&check.job.subject, &check.state) {
+            (JobSubject::GitHub(WorkItemId::PullRequest { repo, number }), WorktreeState::Present) => {
+                if check.activity != Some(SessionActivity::Idle) {
+                    None
+                } else {
+                    let open_pr = observation
+                        .pull_requests
+                        .iter()
+                        .find(|pr| pr.repo.same(repo) && pr.number == *number);
+                    open_pr.and_then(|pr| {
+                        let points = review_points(
+                            pr.details.as_ref(),
+                            pr.author.as_deref(),
+                            &observation.viewer.login,
+                            &[],
+                        );
+                        points
+                            .points
+                            .iter()
+                            .any(|p| p.state == PointState::NeedsDecision)
+                            .then(|| JobOutcome {
+                                kind: JobOutcomeKind::NeedsHuman,
+                                recorded_at: now,
+                                detail: Some(
+                                    "session is idle with review points needing a decision"
+                                        .to_owned(),
+                                ),
+                            })
+                    })
+                }
+            }
+            (JobSubject::GitHub(WorkItemId::PullRequest { repo, number }), WorktreeState::Missing) => {
+                if !observation
+                    .coverage
+                    .read_completely(repo, SourceKind::PullRequests)
+                {
+                    None
+                } else {
+                    let is_open = observation
+                        .pull_requests
+                        .iter()
+                        .any(|pr| pr.repo.same(repo) && pr.number == *number);
+                    if is_open {
+                        Some(JobOutcome {
+                            kind: JobOutcomeKind::Abandoned,
+                            recorded_at: now,
+                            detail: Some(
+                                "worktree is gone while pull request is still open".to_owned(),
+                            ),
+                        })
+                    } else {
+                        match observed_pr_state(observation, repo, *number) {
+                            Some(ObservedPrState::Merged) => Some(JobOutcome {
+                                kind: JobOutcomeKind::Merged,
+                                recorded_at: now,
+                                detail: Some(
+                                    "pull request observed merged and worktree is gone".to_owned(),
+                                ),
+                            }),
+                            Some(ObservedPrState::Open) => Some(JobOutcome {
+                                kind: JobOutcomeKind::Abandoned,
+                                recorded_at: now,
+                                detail: Some(
+                                    "worktree is gone while pull request is still open".to_owned(),
+                                ),
+                            }),
+                            Some(ObservedPrState::Closed) | None => Some(JobOutcome {
+                                kind: JobOutcomeKind::Closed,
+                                recorded_at: now,
+                                detail: Some(
+                                    "pull request no longer open and worktree is gone".to_owned(),
+                                ),
+                            }),
+                        }
+                    }
+                }
+            }
+            (JobSubject::LandingGroup(group), WorktreeState::Missing) => {
+                let coverage_complete = if group.members.is_empty() {
+                    observation
+                        .coverage
+                        .read_completely(&check.job.target, SourceKind::PullRequests)
+                } else {
+                    group.members.iter().all(|m| {
+                        observation
+                            .coverage
+                            .read_completely(&m.pr.repo, SourceKind::PullRequests)
+                    })
+                };
+                if !coverage_complete {
+                    None
+                } else {
+                    let all_merged = !group.members.is_empty()
+                        && group.members.iter().all(|m| {
+                            !observation
+                                .pull_requests
+                                .iter()
+                                .any(|pr| pr.repo.same(&m.pr.repo) && pr.number == m.pr.number)
+                                && observed_pr_state(observation, &m.pr.repo, m.pr.number)
+                                    == Some(ObservedPrState::Merged)
+                        });
+                    if all_merged {
+                        Some(JobOutcome {
+                            kind: JobOutcomeKind::Merged,
+                            recorded_at: now,
+                            detail: Some(
+                                "all landing group members observed merged and worktree is gone"
+                                    .to_owned(),
+                            ),
+                        })
+                    } else {
+                        Some(JobOutcome {
+                            kind: JobOutcomeKind::Abandoned,
+                            recorded_at: now,
+                            detail: Some(
+                                "worktree is gone with no full landing group merge evidence"
+                                    .to_owned(),
+                            ),
+                        })
+                    }
+                }
+            }
+            (JobSubject::GitHub(item), WorktreeState::Missing) => {
+                let kind = SourceKind::for_work_item(item.kind());
+                let complete = item
+                    .repo()
+                    .is_some_and(|repo| observation.coverage.read_completely(repo, kind));
+                complete.then(|| JobOutcome {
+                    kind: JobOutcomeKind::Abandoned,
+                    recorded_at: now,
+                    detail: Some("worktree is gone".to_owned()),
+                })
+            }
+            (JobSubject::LinearIssue { owner, .. }, WorktreeState::Missing) => {
+                linear_assigned_complete(observation, owner).then(|| JobOutcome {
+                    kind: JobOutcomeKind::Abandoned,
+                    recorded_at: now,
+                    detail: Some("worktree is gone".to_owned()),
+                })
+            }
+            (_, WorktreeState::Present | WorktreeState::Unknown(_)) => None,
+        };
+        if let Some(outcome) = outcome {
+            outcomes.push((check.job.session.clone(), outcome));
+        }
+    }
+    outcomes
 }
 
 /// The smallest suffix `n` for which `<worktree_name>-n` and `<branch>-n` are
