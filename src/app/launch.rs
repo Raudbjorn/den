@@ -141,6 +141,9 @@ pub(super) struct Sheet {
     pub prompt_scroll: usize,
     /// Scroll offset for the command viewport.
     pub command_scroll: usize,
+    /// Most recently sent steering text on a LiveJob sheet, held only until
+    /// a pre-delivery failure notice restores it or another sheet action clears it.
+    pub pending_steering: Option<String>,
 }
 
 /// A Linear Issue's Start or Implement sheet (#38).
@@ -325,6 +328,7 @@ impl App {
             workflows: None,
             prompt_scroll: 0,
             command_scroll: 0,
+            pending_steering: None,
         };
         let effects = self.inspect_for(&mut sheet, "opened");
         self.overlay = Some(OverlayState::Launch(Box::new(sheet)));
@@ -570,10 +574,12 @@ impl App {
                     sheet.prompt_scroll = 0;
                     if key == Key::Enter {
                         let effects = if text.trim().is_empty() {
+                            sheet.pending_steering = None;
                             sheet.notice =
                                 Some("Nothing sent: steering message is empty".to_owned());
                             Vec::new()
                         } else {
+                            sheet.pending_steering = Some(text.clone());
                             vec![
                                 Effect::log(
                                     LogLevel::Info,
@@ -592,6 +598,7 @@ impl App {
                         self.overlay = Some(OverlayState::Launch(sheet));
                         return effects;
                     }
+                    sheet.pending_steering = None;
                 }
             }
             self.overlay = Some(OverlayState::Launch(sheet));
@@ -658,13 +665,21 @@ impl App {
                 | SheetState::Inspecting
                 | SheetState::LiveJob { .. }
                 | SheetState::JobUnknown { .. },
-            ) => effects = self.switch_target(&mut sheet),
+            ) => {
+                if matches!(sheet.state, SheetState::LiveJob { .. }) {
+                    sheet.pending_steering = None;
+                    sheet.prompt = PromptEditor::default();
+                }
+                effects = self.switch_target(&mut sheet);
+            }
             (Key::Enter, SheetState::Ready { plan, .. }) if plan.landing.is_some() => {
                 effects = self.check_land(&mut sheet);
             }
             (Key::Enter, SheetState::Ready { .. }) => effects = self.launch(&mut sheet),
             (Key::Char('o'), SheetState::LiveJob { check, view }) => {
                 let (check, view) = (check.clone(), view.clone());
+                sheet.pending_steering = None;
+                sheet.prompt = PromptEditor::default();
                 let settings = self.reopen_settings(&check.job);
                 let policy = self.policies.for_owner(check.job.owner());
                 effects = open_existing(
@@ -677,13 +692,14 @@ impl App {
                 );
             }
             (Key::Char('w'), SheetState::LiveJob { check, .. }) => {
+                sheet.pending_steering = None;
                 effects = vec![Effect::FocusJobWindow {
                     session: check.job.session.clone(),
                     worktree: check.job.worktree.clone(),
                 }];
             }
             (Key::Char('s'), SheetState::LiveJob { .. }) => {
-                sheet.prompt = PromptEditor::default();
+                sheet.pending_steering = None;
                 sheet.prompt_scroll = 0;
                 sheet.editing = true;
             }
@@ -695,6 +711,8 @@ impl App {
                 Some(refusal) => sheet.notice = Some(format!("can't start fresh: {refusal}")),
                 None => {
                     let (check, view) = (check.clone(), view.clone());
+                    sheet.pending_steering = None;
+                    sheet.prompt = PromptEditor::default();
                     effects = self.start_fresh(&mut sheet, check, &view);
                 }
             },

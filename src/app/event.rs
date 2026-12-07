@@ -4,6 +4,7 @@ use crate::{
     cache::{CacheError, CachedObservation},
     domain::{Observation, WorkItemId},
     handoff::{JobsCheck, LaunchReport, WorkspaceView},
+    jobs::JobOutcomeKind,
     ports::{
         LinearIssueRead, LinearSurvey, LinearWriteKind, LinearWriteOutcome, MemberStatesRead,
         SurveyFailure,
@@ -128,5 +129,12 @@ pub enum Event {
     /// when no matching window exists or `KITTY_LISTEN_ON` is unset).
     Notice {
         message: String,
+    },
+    /// Recording a Job outcome failed on the Store lane; App clears its
+    /// in-memory deduplication entry so a later check can retry.
+    JobOutcomeRecordFailed {
+        session: String,
+        kind: JobOutcomeKind,
+        error: String,
     },
 }

@@ -368,26 +368,111 @@ pub fn ensure_window_exists_in(
     }
 }
 
-/// Finds the Kitty window matching a Job, preferring a foreground command line
-/// naming `session` (especially in `worktree`) over a `cwd == worktree` match
-/// alone so an unrelated shell in the same worktree does not steal Job actions.
+/// Extracts the Claude Code session name from a foreground command line when
+/// the executable is `claude` and the session is passed via `-n <session>`,
+/// `--resume <session>`, `-n=<session>`, or `--resume=<session>`.
+fn cmdline_claude_session(argv: &[String]) -> Option<&str> {
+    let is_claude = argv
+        .first()
+        .and_then(|program| Path::new(program).file_name())
+        .is_some_and(|name| name == CLAUDE_PROGRAM);
+    if !is_claude {
+        return None;
+    }
+    let mut args = argv.iter().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "-n" || arg == "--resume" {
+            return args.next().map(String::as_str);
+        }
+        if let Some(value) = arg
+            .strip_prefix("-n=")
+            .or_else(|| arg.strip_prefix("--resume="))
+        {
+            return Some(value);
+        }
+        if matches!(
+            arg.as_str(),
+            "--permission-mode" | "--setting-sources" | "--append-system-prompt"
+        ) {
+            let _ = args.next();
+        }
+    }
+    None
+}
+
+fn window_matches_session(window: &KittyWindow, session: &str) -> bool {
+    !session.is_empty()
+        && window
+            .foreground_cmdlines
+            .iter()
+            .any(|argv| cmdline_claude_session(argv) == Some(session))
+}
+
+/// Checks that the foreground identity observed before pasting is still present
+/// before submitting `\r`, so a Job exiting to a shell during `submit_delay`
+/// never receives a bare carriage return.
+fn foreground_identity_preserved(before: &KittyWindow, after: &KittyWindow) -> bool {
+    let before_sessions: Vec<&str> = before
+        .foreground_cmdlines
+        .iter()
+        .filter_map(|argv| cmdline_claude_session(argv))
+        .collect();
+    if !before_sessions.is_empty() {
+        before_sessions
+            .iter()
+            .all(|session| window_matches_session(after, session))
+    } else {
+        after.foreground_cmdlines == before.foreground_cmdlines
+    }
+}
+
+fn find_job_window_matching<'a>(
+    windows: &'a [KittyWindow],
+    session: &str,
+    worktree: &Path,
+    allow_cwd_fallback: bool,
+) -> Option<&'a KittyWindow> {
+    let matches_cwd = |w: &KittyWindow| w.cwd.as_deref() == Some(worktree);
+    let matches_session = |w: &KittyWindow| window_matches_session(w, session);
+    windows
+        .iter()
+        .find(|w| matches_session(w) && matches_cwd(w))
+        .or_else(|| {
+            windows
+                .iter()
+                .find(|w| matches_session(w) && w.cwd.is_none())
+        })
+        .or_else(|| {
+            allow_cwd_fallback
+                .then(|| windows.iter().find(|w| matches_cwd(w)))
+                .flatten()
+        })
+}
+
+/// Finds the Kitty window matching a Job for focusing: prefers a Claude
+/// foreground process naming `session` in `worktree` (or with absent `cwd`),
+/// never matches a window whose `cwd` is a different path, and falls back to a
+/// `cwd == worktree` window only when no window matches the session.
 pub fn find_job_window<'a>(
     windows: &'a [KittyWindow],
     session: &str,
     worktree: &Path,
 ) -> Option<&'a KittyWindow> {
-    let matches_cwd = |w: &KittyWindow| w.cwd.as_deref() == Some(worktree);
-    let matches_session = |w: &KittyWindow| {
-        !session.is_empty()
-            && w.foreground_cmdlines
-                .iter()
-                .any(|args| args.iter().any(|arg| arg == session))
-    };
-    windows
-        .iter()
-        .find(|w| matches_session(w) && matches_cwd(w))
-        .or_else(|| windows.iter().find(|w| matches_session(w)))
-        .or_else(|| windows.iter().find(|w| matches_cwd(w)))
+    find_job_window_matching(windows, session, worktree, true)
+}
+
+/// Finds the Kitty window matching a Job for steering (`send-text`): requires a
+/// verified Claude session match in `worktree` (or with absent `cwd`) and never
+/// falls back to an unrelated shell matched only by `cwd`.
+pub fn find_job_window_for_steer<'a>(
+    windows: &'a [KittyWindow],
+    session: &str,
+    worktree: &Path,
+) -> Option<&'a KittyWindow> {
+    find_job_window_matching(windows, session, worktree, false)
 }
 
 /// Why [`KittyControl::try_from_lookup`] could not build a controller.
@@ -537,13 +622,14 @@ impl KittyControl {
     }
 
     /// Verifies `win_id` is currently open in this Kitty instance, and when
-    /// `forbid_self` is set, refuses to target `den`'s own window.
-    fn ensure_window_exists(
+    /// `forbid_self` is set, refuses to target `den`'s own window or any window
+    /// when PID metadata cannot confirm which window hosts `den`.
+    fn ensure_window_exists_entry(
         &self,
         win_id: &str,
         operation: &str,
         forbid_self: bool,
-    ) -> Result<u64, LaunchError> {
+    ) -> Result<KittyLsWindow, LaunchError> {
         let win_num = parse_window_id(win_id, operation)?;
         let entries = self.list_ls_entries().map_err(|e| LaunchError {
             operation: operation.to_owned(),
@@ -568,18 +654,24 @@ impl KittyControl {
                 .flatten();
             let resolved_self =
                 find_self_window_for_pid(&entries, self.env_window_id, self.self_pid);
-            // Fail closed whenever PID metadata cannot rule out that `win_num`
-            // is den's own window (ADR-0013: never infer safety without facts).
-            let target_is_self = resolved_self.is_some_and(|w| w.window.id == win_num)
+            // Fail closed whenever PID metadata cannot confirm which window is
+            // den's own window (ADR-0013: never infer safety from stale
+            // `den_home` or `is_self` markers without a PID match).
+            let target_is_self = pid_self.is_some_and(|w| w.window.id == win_num)
                 || (pid_self.is_none()
-                    && (target.is_self || target.den_home || self.env_window_id == Some(win_num)));
+                    && (resolved_self.is_some_and(|w| w.window.id == win_num)
+                        || target.is_self
+                        || target.den_home
+                        || self.env_window_id == Some(win_num)));
             if target_is_self {
                 return Err(LaunchError {
                     operation: operation.to_owned(),
                     detail: format!("refusing to target den's own kitty window {win_num}"),
                 });
             }
-            if self.env_window_id.is_some() && resolved_self.is_none() {
+            if (self.self_pid > 0 && pid_self.is_none())
+                || (self.env_window_id.is_some() && resolved_self.is_none())
+            {
                 return Err(LaunchError {
                     operation: operation.to_owned(),
                     detail: format!(
@@ -588,19 +680,23 @@ impl KittyControl {
                 });
             }
         }
-        Ok(win_num)
+        Ok(target.clone())
     }
 
-    /// Submits already-pasted input in `win_id` by sending a carriage return
-    /// after verifying the window still exists and is not `den`'s own window.
-    /// Used both as the second phase of [`Self::send_text_bracketed`] and as
-    /// a safe recovery action when paste succeeded but submit failed.
-    pub fn submit_window(&self, win_id: &str) -> Result<(), LaunchError> {
-        let operation = format!("submit text in kitty window {win_id}");
-        let win_num = self.ensure_window_exists(win_id, &operation, true)?;
+    fn ensure_window_exists(
+        &self,
+        win_id: &str,
+        operation: &str,
+        forbid_self: bool,
+    ) -> Result<u64, LaunchError> {
+        self.ensure_window_exists_entry(win_id, operation, forbid_self)
+            .map(|entry| entry.window.id)
+    }
+
+    fn send_submit_cr(&self, win_num: u64, operation: &str) -> Result<(), LaunchError> {
         let matcher = format!("id:{win_num}");
         self.run_kitty(
-            &operation,
+            operation,
             &["send-text", "--match", &matcher, "--stdin"],
             b"\r",
             Duration::from_secs(KITTY_ACTION_TIMEOUT_SECS),
@@ -608,10 +704,20 @@ impl KittyControl {
         Ok(())
     }
 
+    /// Submits already-pasted input in `win_id` by sending a carriage return
+    /// after verifying the window still exists and is not `den`'s own window.
+    /// Used as a safe recovery action when paste succeeded without submit.
+    pub fn submit_window(&self, win_id: &str) -> Result<(), LaunchError> {
+        let operation = format!("submit text in kitty window {win_id}");
+        let win_num = self.ensure_window_exists(win_id, &operation, true)?;
+        self.send_submit_cr(win_num, &operation)
+    }
+
     /// Sends `text` via bracketed paste, waits `submit_delay`, re-verifies the
-    /// target window exists, then submits `\r`. If the paste succeeded but the
-    /// post-delay verification or submit RPC fails, reports that text was
-    /// delivered but not submitted so callers do not blindly resend and double-paste.
+    /// target window still exists with the same foreground identity, then
+    /// submits `\r`. Reports distinctly when pre-submit verification fails
+    /// (definitely not submitted) vs when the submit RPC itself fails (submit
+    /// result is unknown) so callers never blindly double-paste.
     pub fn send_text_bracketed(
         &self,
         win_id: &str,
@@ -619,7 +725,8 @@ impl KittyControl {
         submit_delay: Duration,
     ) -> Result<(), LaunchError> {
         let operation = format!("send text to kitty window {win_id}");
-        let win_num = self.ensure_window_exists(win_id, &operation, true)?;
+        let before = self.ensure_window_exists_entry(win_id, &operation, true)?;
+        let win_num = before.window.id;
         let matcher = format!("id:{win_num}");
         // Kitty's `--bracketed-paste` takes choices `disable|auto|enable`
         // (bare flag exits 1); `=` binds the value so it cannot be mistaken
@@ -639,11 +746,32 @@ impl KittyControl {
         if !submit_delay.is_zero() {
             std::thread::sleep(submit_delay);
         }
-        if let Err(err) = self.submit_window(win_id) {
+        let submit_op = format!("submit text in kitty window {win_id}");
+        let after = match self.ensure_window_exists_entry(win_id, &submit_op, true) {
+            Ok(after) => after,
+            Err(err) => {
+                return Err(LaunchError {
+                    operation,
+                    detail: format!(
+                        "text was delivered but not submitted ({}): focus window {win_num} to inspect or press Enter rather than resending",
+                        err.detail
+                    ),
+                });
+            }
+        };
+        if !foreground_identity_preserved(&before.window, &after.window) {
             return Err(LaunchError {
                 operation,
                 detail: format!(
-                    "text was delivered but not submitted ({}): focus window {win_num} to inspect or press Enter rather than resending",
+                    "text was delivered but not submitted (foreground process in kitty window {win_num} changed): inspect window {win_num} before pressing Enter"
+                ),
+            });
+        }
+        if let Err(err) = self.send_submit_cr(win_num, &submit_op) {
+            return Err(LaunchError {
+                operation,
+                detail: format!(
+                    "text was delivered; submit result is unknown ({}): inspect window {win_num} before pressing Enter",
                     err.detail
                 ),
             });

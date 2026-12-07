@@ -851,7 +851,19 @@ fn same_named_repos_from_different_owners_do_not_cross_update_each_other()
     let alice_key = JobKey::of(&alice_job);
     assert!(store.update_outcome(&alice_key.to_selector(), &abandoned)?);
     let loaded = store.load()?;
-    assert_eq!(loaded[0].outcome, Some(abandoned));
+    assert_eq!(loaded[0].outcome, Some(abandoned.clone()));
     assert_eq!(loaded[1].outcome, None);
+
+    // Even after alice's record already has a terminal outcome, a bare session
+    // name is STILL ambiguous across all matching records and must not mutate bob's job.
+    let merged = JobOutcome {
+        kind: JobOutcomeKind::Merged,
+        recorded_at: newer,
+        detail: Some("merged".to_owned()),
+    };
+    assert!(!store.update_outcome(&shared_session, &merged)?);
+    let after_second_bare = store.load()?;
+    assert_eq!(after_second_bare[0].outcome, Some(abandoned));
+    assert_eq!(after_second_bare[1].outcome, None);
     Ok(())
 }

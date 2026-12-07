@@ -1058,6 +1058,7 @@ impl TerminalControl for FakeTerminalControl {
 pub struct FakeJobs {
     records: Mutex<Vec<JobRecord>>,
     load_error: Mutex<Option<JobStoreError>>,
+    next_update_error: Mutex<Option<JobStoreError>>,
 }
 
 impl FakeJobs {
@@ -1071,6 +1072,10 @@ impl FakeJobs {
 
     pub fn fail_load(&self, error: JobStoreError) {
         *self.load_error.lock().expect("lock") = Some(error);
+    }
+
+    pub fn fail_next_update_outcome(&self, error: JobStoreError) {
+        *self.next_update_error.lock().expect("lock") = Some(error);
     }
 }
 
@@ -1088,6 +1093,14 @@ impl JobStore for FakeJobs {
     }
 
     fn update_outcome(&self, session: &str, outcome: &JobOutcome) -> Result<bool, JobStoreError> {
+        if let Some(error) = self
+            .next_update_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return Err(error);
+        }
         if let Some(error) = self
             .load_error
             .lock()

@@ -69,10 +69,17 @@ pub fn perform(effect: &Effect, ports: &Ports) -> Vec<Event> {
                 .map_err(|e| e.to_string()),
         }],
         Effect::RecordJobOutcome { session, outcome } => {
-            if let Err(error) = ports.jobs.update_outcome(session, outcome) {
-                tracing::warn!(session = %session, %error, "could not record Job outcome");
+            match ports.jobs.update_outcome(session, outcome) {
+                Ok(_) => Vec::new(),
+                Err(error) => {
+                    tracing::warn!(session = %session, %error, "could not record Job outcome");
+                    vec![Event::JobOutcomeRecordFailed {
+                        session: session.clone(),
+                        kind: outcome.kind,
+                        error: error.to_string(),
+                    }]
+                }
             }
-            Vec::new()
         }
         Effect::Reopen { id, plan } => vec![Event::LaunchFinished {
             id: *id,
@@ -83,7 +90,7 @@ pub fn perform(effect: &Effect, ports: &Ports) -> Vec<Event> {
             )),
         }],
         Effect::FocusJobWindow { session, worktree } => {
-            let (control, win_id) = match resolve_job_window(ports, session, worktree) {
+            let (control, win_id) = match resolve_job_window(ports, session, worktree, true) {
                 Ok(found) => found,
                 Err(notice) => return vec![notice],
             };
@@ -99,14 +106,14 @@ pub fn perform(effect: &Effect, ports: &Ports) -> Vec<Event> {
             worktree,
             text,
         } => {
-            let (control, win_id) = match resolve_job_window(ports, session, worktree) {
+            let (control, win_id) = match resolve_job_window(ports, session, worktree, false) {
                 Ok(found) => found,
                 Err(notice) => return vec![notice],
             };
             match control.send_text(&win_id.to_string(), text) {
                 Ok(()) => Vec::new(),
                 Err(error) => {
-                    let message = if error.detail.contains("delivered but not submitted") {
+                    let message = if error.detail.contains("text was delivered") {
                         format!("Steering incomplete: {error}")
                     } else {
                         format!("Could not send text to Kitty window: {error}")
@@ -147,6 +154,7 @@ fn resolve_job_window<'a>(
     ports: &'a Ports,
     session: &str,
     worktree: &std::path::Path,
+    allow_cwd_fallback: bool,
 ) -> Result<(&'a dyn super::TerminalControl, u64), Event> {
     let Some(control) = ports.terminal_control.as_deref() else {
         return Err(Event::Notice {
@@ -159,7 +167,12 @@ fn resolve_job_window<'a>(
     let windows = control.list_windows().map_err(|error| Event::Notice {
         message: format!("Could not list Kitty windows: {error}"),
     })?;
-    let Some(win) = crate::launcher::find_job_window(&windows, session, worktree) else {
+    let win = if allow_cwd_fallback {
+        crate::launcher::find_job_window(&windows, session, worktree)
+    } else {
+        crate::launcher::find_job_window_for_steer(&windows, session, worktree)
+    };
+    let Some(win) = win else {
         return Err(Event::Notice {
             message: format!(
                 "No open Kitty window found for Job {session} ({})",

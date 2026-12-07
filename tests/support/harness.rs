@@ -156,7 +156,10 @@ impl Harness {
 
     /// Connects a Kitty remote-control test double to the harness's ports.
     #[must_use]
-    pub fn with_terminal_control(mut self, ctrl: Arc<FakeTerminalControl>) -> Self {
+    pub fn with_terminal_control(
+        mut self,
+        ctrl: Arc<impl den::ports::TerminalControl + 'static>,
+    ) -> Self {
         self.ports.terminal_control = Some(ctrl);
         self
     }

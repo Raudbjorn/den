@@ -131,7 +131,12 @@ pub fn lines(sheet: &LaunchSheet, width: usize, rows: usize, glyphs: glyphs::Gly
     let head = take(&head, usize::MAX, &mut left, width, glyphs);
     let linear_writes = take(&linear_writes, usize::MAX, &mut left, width, glyphs);
     let messages = take(&messages, usize::MAX, &mut left, width, glyphs);
-    let reviewers = take(&reviewers, REVIEWERS_MAX_ROWS, &mut left, width, glyphs);
+    let reviewers_editing = sheet.reviewers.as_ref().is_some_and(|r| r.editing);
+    let reviewers = if reviewers_editing {
+        take_without_ellipsis(&reviewers, REVIEWERS_MAX_ROWS, &mut left)
+    } else {
+        take(&reviewers, REVIEWERS_MAX_ROWS, &mut left, width, glyphs)
+    };
 
     // Reserve rows for compact launch metadata before expanding the scrollable
     // prompt and command viewports beyond their floors, so TARGET/BASE/WORKTREE
@@ -161,7 +166,7 @@ pub fn lines(sheet: &LaunchSheet, width: usize, rows: usize, glyphs: glyphs::Gly
                 sheet.prompt_scroll,
             );
             if editing {
-                take(&scrolled, prompt_cap, &mut left, width, glyphs)
+                take_without_ellipsis(&scrolled, prompt_cap, &mut left)
             } else {
                 take_with_more(&scrolled, prompt_cap, &mut left, width, glyphs)
             }
@@ -234,6 +239,14 @@ fn take(
     let n = section.len().min(cap).min(*left);
     *left -= n;
     cut(section, n, width, glyphs)
+}
+
+/// Up to `cap` lines of an actively-edited input section, without appending an
+/// ellipsis on the last row so the cursor cell is never overwritten.
+fn take_without_ellipsis(section: &[Line], cap: usize, left: &mut usize) -> Vec<Line> {
+    let n = section.len().min(cap).min(*left);
+    *left -= n;
+    section.iter().take(n).cloned().collect()
 }
 
 /// The first `n` lines of `section`, the last ended with the profile's
@@ -634,6 +647,72 @@ mod tests {
                     assert!(text.is_ascii(), "{profile:?}: {text:?}");
                 }
             }
+        }
+    }
+
+    /// While editing a wrapped prompt with additional rows below the viewport,
+    /// the cursor cell at the end of the last visible row must never be
+    /// overwritten by an ellipsis.
+    #[test]
+    fn editing_prompt_keeps_cursor_visible_on_clipped_last_row() {
+        const WIDTH: usize = 20;
+        const ROWS: usize = 40;
+        // Build PROMPT_MAX_ROWS + 3 full-width rows (each 20 'a's) and place
+        // the cursor at the end of the last visible row (index PROMPT_MAX_ROWS - 1).
+        // With the cursor inserted there, that row is full width and extra rows
+        // remain below the viewport.
+        let row_text = "a".repeat(WIDTH - 1);
+        let rows: Vec<String> = vec![row_text; PROMPT_MAX_ROWS + 3];
+        // Insert newlines so every row maps 1:1 to a wrapped line.
+        let text = rows.join("\n");
+        // Cursor at the end of row `PROMPT_MAX_ROWS - 1`:
+        let cursor = rows[..PROMPT_MAX_ROWS]
+            .iter()
+            .map(|r| r.chars().count())
+            .sum::<usize>()
+            + (PROMPT_MAX_ROWS - 1);
+        let sheet = LaunchSheet {
+            label: "LAUNCH".to_owned(),
+            reference: "octo/app #7".to_owned(),
+            title: "A title".to_owned(),
+            next_step: "Review".to_owned(),
+            status: LaunchStatus::Ready,
+            headline: "Editing".to_owned(),
+            fields: Vec::new(),
+            prompt: Some(PromptField {
+                text,
+                cursor,
+                editing: true,
+            }),
+            reviewers: None,
+            linear_writes: Vec::new(),
+            command: None,
+            messages: Vec::new(),
+            prompt_scroll: 0,
+            command_scroll: 0,
+        };
+        for profile in [GlyphProfile::Unicode, GlyphProfile::Ascii] {
+            let glyphs = glyphs::for_profile(profile);
+            let rendered = lines(&sheet, WIDTH, ROWS, glyphs);
+            let prompt_lines: Vec<&str> = rendered
+                .iter()
+                .filter(|(_, _, style)| *style == LineStyle::InputActive)
+                .map(|(_, text, _)| text.as_str())
+                .collect();
+            assert_eq!(
+                prompt_lines.len(),
+                PROMPT_MAX_ROWS,
+                "{profile:?}: {prompt_lines:?}"
+            );
+            let last = prompt_lines.last().copied().unwrap_or_default();
+            assert!(
+                last.ends_with(glyphs.cursor),
+                "cursor must stay visible at end of clipped editing row ({profile:?}): {last:?}"
+            );
+            assert!(
+                !last.contains(glyphs.ellipsis),
+                "ellipsis must not overwrite editing row ({profile:?}): {last:?}"
+            );
         }
     }
 }

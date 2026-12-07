@@ -67,15 +67,14 @@ struct HeldAnswer {
     now: Timestamp,
 }
 
-/// Identity of an in-flight launch or reopen so a failure can be routed
-/// through `Effect::RecordJobOutcome` even if the sheet was closed.
-enum InFlightLaunch {
-    Launch {
-        subject: JobSubject,
-        worktree: PathBuf,
-        session: String,
-    },
-    Reopen(JobKey),
+/// Identity of an in-flight fresh launch so a failure can be routed through
+/// `Effect::RecordJobOutcome` even if the sheet was closed. Reopens of an
+/// existing Live Job are intentionally excluded: a failed reopen must never
+/// mark the existing Job terminally `Failed`.
+struct InFlightLaunch {
+    subject: JobSubject,
+    worktree: PathBuf,
+    session: String,
 }
 
 pub struct App {
@@ -315,6 +314,11 @@ impl App {
                 self.linear_write_finished(id, write, *outcome)
             }
             Event::JobsChecked { outcome } => self.jobs_checked(outcome),
+            Event::JobOutcomeRecordFailed {
+                session,
+                kind,
+                error,
+            } => self.job_outcome_record_failed(&session, kind, &error),
             Event::UpstreamsStored { outcome } => self.upstreams_stored(outcome),
             Event::Copied { item, outcome } => self.copy_finished(item, outcome),
             Event::Notice { message } => self.notice_received(message),
@@ -461,18 +465,21 @@ impl App {
                 "check Jobs"
             }
             Effect::RecordJobOutcome { session, outcome } => {
-                if let Some(key) = JobKey::parse_selector(&session)
-                    && self.recorded_outcomes.get(&key) == Some(&outcome.kind)
-                {
-                    self.recorded_outcomes.remove(&key);
-                }
+                self.clear_recorded_outcome(&session, outcome.kind);
                 "record Job outcome"
             }
             Effect::FocusJobWindow { .. } => {
                 self.store_notice(format!("Could not queue Kitty window focus: {reason}"));
                 "focus Kitty window"
             }
-            Effect::SendJobText { .. } => {
+            Effect::SendJobText { text, .. } => {
+                if let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut()
+                    && matches!(sheet.state, launch::SheetState::LiveJob { .. })
+                {
+                    sheet.pending_steering = None;
+                    sheet.prompt = editor::PromptEditor::new(&text);
+                    sheet.prompt_scroll = 0;
+                }
                 self.store_notice(format!("Could not queue Kitty window text: {reason}"));
                 "send text to Kitty window"
             }
@@ -1033,8 +1040,37 @@ impl App {
     }
 
     fn notice_received(&mut self, message: String) -> Vec<Effect> {
+        if let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut()
+            && matches!(sheet.state, launch::SheetState::LiveJob { .. })
+            && let Some(draft) = sheet.pending_steering.take()
+            && is_pre_delivery_steering_failure(&message)
+        {
+            sheet.prompt = editor::PromptEditor::new(&draft);
+            sheet.prompt_scroll = 0;
+        }
         self.store_notice(message.clone());
         vec![Effect::log(LogLevel::Warn, message)]
+    }
+
+    fn clear_recorded_outcome(&mut self, selector: &str, kind: JobOutcomeKind) {
+        if let Some(key) = JobKey::parse_selector(selector)
+            && self.recorded_outcomes.get(&key) == Some(&kind)
+        {
+            self.recorded_outcomes.remove(&key);
+        }
+    }
+
+    fn job_outcome_record_failed(
+        &mut self,
+        selector: &str,
+        kind: JobOutcomeKind,
+        error: &str,
+    ) -> Vec<Effect> {
+        self.clear_recorded_outcome(selector, kind);
+        vec![Effect::log(
+            LogLevel::Warn,
+            format!("could not record Job outcome: {error}"),
+        )]
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -1105,55 +1141,35 @@ impl App {
 
     fn track_in_flight_launches(&mut self, effects: &[Effect]) {
         for effect in effects {
-            match effect {
-                Effect::Launch { id, plan } => {
-                    self.in_flight_launches.insert(
-                        *id,
-                        InFlightLaunch::Launch {
-                            subject: plan.subject(),
-                            worktree: plan.worktree.clone(),
-                            session: plan.session.clone(),
-                        },
-                    );
-                }
-                Effect::Reopen { id, plan } => {
-                    self.in_flight_launches
-                        .insert(*id, InFlightLaunch::Reopen(JobKey::of(&plan.job)));
-                }
-                _ => {}
+            if let Effect::Launch { id, plan } = effect {
+                self.in_flight_launches.insert(
+                    *id,
+                    InFlightLaunch {
+                        subject: plan.subject(),
+                        worktree: plan.worktree.clone(),
+                        session: plan.session.clone(),
+                    },
+                );
             }
         }
     }
 
     fn handle_launch_finished(&mut self, id: LaunchId, report: Box<LaunchReport>) -> Vec<Effect> {
         let in_flight = self.in_flight_launches.remove(&id);
-        let failed_outcome = match (&report.outcome, in_flight) {
-            (LaunchOutcome::Failed { step, error }, Some(launch)) => {
-                let recorded_at = self.now.or(match &launch {
-                    InFlightLaunch::Reopen(key) => Some(key.launched_at),
-                    InFlightLaunch::Launch { .. } => None,
-                });
-                recorded_at.map(|now| {
-                    let key = match launch {
-                        InFlightLaunch::Reopen(key) => key,
-                        InFlightLaunch::Launch {
-                            subject,
-                            worktree,
-                            session,
-                        } => JobKey {
-                            subject: subject.folded(),
-                            worktree,
-                            launched_at: now,
-                            session,
-                        },
-                    };
-                    let outcome = JobOutcome {
-                        kind: JobOutcomeKind::Failed,
-                        recorded_at: now,
-                        detail: Some(format!("could not {step}: {error}")),
-                    };
-                    (key, outcome)
-                })
+        let failed_outcome = match (&report.outcome, in_flight, self.now) {
+            (LaunchOutcome::Failed { step, error }, Some(launch), Some(now)) => {
+                let key = JobKey {
+                    subject: launch.subject.folded(),
+                    worktree: launch.worktree,
+                    launched_at: now,
+                    session: launch.session,
+                };
+                let outcome = JobOutcome {
+                    kind: JobOutcomeKind::Failed,
+                    recorded_at: now,
+                    detail: Some(format!("could not {step}: {error}")),
+                };
+                Some((key, outcome))
             }
             _ => None,
         };
@@ -1259,6 +1275,24 @@ impl App {
             }
         }
     }
+}
+
+/// Whether a Kitty remote-control notice proves steering failed before paste
+/// was attempted, so the unsent steering draft can be restored safely without
+/// risking a double-paste.
+fn is_pre_delivery_steering_failure(message: &str) -> bool {
+    if message.starts_with("Steering incomplete:") || message.contains("text was delivered") {
+        return false;
+    }
+    message.starts_with("Kitty remote control is unavailable")
+        || message.starts_with("Could not list Kitty windows:")
+        || message.starts_with("No open Kitty window found for Job ")
+        || message.starts_with("Could not queue Kitty window text:")
+        || (message.starts_with("Could not send text to Kitty window:")
+            && (message.contains("invalid kitty window id")
+                || message.contains("could not verify kitty window")
+                || message.contains("is no longer open")
+                || message.contains("refusing to target")))
 }
 
 impl App {

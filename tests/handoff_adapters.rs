@@ -19,8 +19,9 @@ use den::{
     jobs::{FileJobStore, JobRecord, JobSubject},
     launcher::{
         KittyControl, KittyControlUnavailable, LaunchEnvironment, clipboard_invocation,
-        ensure_window_exists_in, find_job_window, find_self_window_for_pid,
-        kitty_unavailable_notice_with, parse_ls_entries, parse_ls_json, window_mode,
+        ensure_window_exists_in, find_job_window, find_job_window_for_steer,
+        find_self_window_for_pid, kitty_unavailable_notice_with, parse_ls_entries, parse_ls_json,
+        window_mode,
     },
     ports::{
         JobStore, KittyWindow, LaunchError, Launcher, TerminalControl, Workspace, WorktreeAdd,
@@ -1543,20 +1544,52 @@ fn find_job_window_prefers_session_match_over_unrelated_cwd_window() {
             "app-pr7-address-review".to_owned(),
         ]],
     };
-    let job_elsewhere = KittyWindow {
+    let job_no_cwd = KittyWindow {
         id: 33,
         title: "claude".to_owned(),
         is_focused: false,
-        cwd: Some(PathBuf::from("/tmp/wt-7/subdir")),
+        cwd: None,
+        foreground_cmdlines: vec![vec![
+            "/usr/local/bin/claude".to_owned(),
+            "--resume=app-pr7-address-review".to_owned(),
+        ]],
+    };
+    let job_other_wt = KittyWindow {
+        id: 44,
+        title: "claude".to_owned(),
+        is_focused: false,
+        cwd: Some(PathBuf::from("/tmp/bob-wt-7")),
         foreground_cmdlines: vec![vec![
             "claude".to_owned(),
+            "-n=app-pr7-address-review".to_owned(),
+        ]],
+    };
+    let prompt_mention_only = KittyWindow {
+        id: 55,
+        title: "claude".to_owned(),
+        is_focused: false,
+        cwd: Some(wt.clone()),
+        foreground_cmdlines: vec![vec![
+            "claude".to_owned(),
+            "-n".to_owned(),
+            "other-session".to_owned(),
+            "app-pr7-address-review".to_owned(),
+        ]],
+    };
+    let non_claude_flag = KittyWindow {
+        id: 66,
+        title: "vim".to_owned(),
+        is_focused: false,
+        cwd: Some(wt.clone()),
+        foreground_cmdlines: vec![vec![
+            "vim".to_owned(),
             "-n".to_owned(),
             "app-pr7-address-review".to_owned(),
         ]],
     };
 
     // Unrelated shell appears first with the exact worktree cwd; the Job window
-    // naming the session must win.
+    // naming the session via Claude's `-n` flag must win for both focus and steer.
     assert_eq!(
         find_job_window(
             &[unrelated_shell.clone(), job_in_wt.clone()],
@@ -1566,26 +1599,84 @@ fn find_job_window_prefers_session_match_over_unrelated_cwd_window() {
         .map(|w| w.id),
         Some(22)
     );
-    // Even when the Job's cwd moved to a subdir, its session match beats the
-    // unrelated shell in the worktree root.
+    assert_eq!(
+        find_job_window_for_steer(
+            &[unrelated_shell.clone(), job_in_wt.clone()],
+            "app-pr7-address-review",
+            &wt
+        )
+        .map(|w| w.id),
+        Some(22)
+    );
+
+    // A matching Claude `--resume=<session>` window with absent cwd beats an
+    // unrelated shell in the worktree root for both focus and steer.
     assert_eq!(
         find_job_window(
-            &[unrelated_shell.clone(), job_elsewhere.clone()],
+            &[unrelated_shell.clone(), job_no_cwd.clone()],
             "app-pr7-address-review",
             &wt
         )
         .map(|w| w.id),
         Some(33)
     );
-    // When two windows mention the session, prefer the one in the worktree.
     assert_eq!(
-        find_job_window(&[job_elsewhere, job_in_wt], "app-pr7-address-review", &wt).map(|w| w.id),
+        find_job_window_for_steer(
+            &[unrelated_shell.clone(), job_no_cwd.clone()],
+            "app-pr7-address-review",
+            &wt
+        )
+        .map(|w| w.id),
+        Some(33)
+    );
+
+    // When both a cwd=None match and a cwd=worktree match exist, prefer cwd=worktree.
+    assert_eq!(
+        find_job_window(&[job_no_cwd, job_in_wt], "app-pr7-address-review", &wt).map(|w| w.id),
         Some(22)
     );
-    // Fall back to cwd match only when no window names the session.
+
+    // Never match a same-named session whose cwd is a DIFFERENT worktree/repo.
     assert_eq!(
-        find_job_window(&[unrelated_shell], "app-pr7-address-review", &wt).map(|w| w.id),
+        find_job_window(
+            std::slice::from_ref(&job_other_wt),
+            "app-pr7-address-review",
+            &wt
+        )
+        .map(|w| w.id),
+        None
+    );
+    assert_eq!(
+        find_job_window_for_steer(&[job_other_wt], "app-pr7-address-review", &wt).map(|w| w.id),
+        None
+    );
+
+    // Arbitrary prompt text or non-claude binaries mentioning the session never
+    // satisfy steering's verified-session requirement.
+    assert_eq!(
+        find_job_window_for_steer(
+            &[prompt_mention_only, non_claude_flag],
+            "app-pr7-address-review",
+            &wt
+        )
+        .map(|w| w.id),
+        None
+    );
+
+    // Focus may fall back to cwd == worktree when no window names the session,
+    // but steering MUST NOT fall back to an unrelated shell solely by cwd.
+    assert_eq!(
+        find_job_window(
+            std::slice::from_ref(&unrelated_shell),
+            "app-pr7-address-review",
+            &wt
+        )
+        .map(|w| w.id),
         Some(11)
+    );
+    assert_eq!(
+        find_job_window_for_steer(&[unrelated_shell], "app-pr7-address-review", &wt).map(|w| w.id),
+        None
     );
 }
 
@@ -1619,9 +1710,9 @@ esac
     let path_val = temp.path().as_os_str().to_os_string();
 
     // Case 1: KITTY_WINDOW_ID=20 is stale (window 20 doesn't host self_pid 9999),
-    // and no window exposes self_pid 9999, while window 10 carries `den_home=1`.
-    // Both window 10 (self via fallback) and window 20 (unverified env id) must
-    // be refused; only clearly-distinct window 30 is allowed.
+    // and no window exposes self_pid 9999, while window 10 carries a stale
+    // `den_home=1` marker. Without PID proof, stale `den_home` (or `is_self`)
+    // must NOT pass window 30: every send/close fails closed.
     std::fs::write(
         &ls_file,
         r#"[{"id":1,"tabs":[{"id":2,"windows":[
@@ -1646,14 +1737,17 @@ esac
     assert!(ctrl.close_window("10").is_err());
     assert!(ctrl.send_text("20", "never-hit-unverified-env-id").is_err());
     assert!(ctrl.close_window("20").is_err());
-    ctrl.send_text("30", "safe-target")?;
+    assert!(
+        ctrl.send_text("30", "must-refuse-without-pid-proof")
+            .is_err()
+    );
+    assert!(ctrl.close_window("30").is_err());
 
     let log_case1 = std::fs::read_to_string(&log_file)?;
     assert!(
-        !log_case1.contains("id:10") && !log_case1.contains("id:20"),
-        "self or unverified env window must never receive send/close: {log_case1}"
+        !log_case1.contains("send-text") && !log_case1.contains("close-window"),
+        "stale den_home without PID proof must fail closed for all windows: {log_case1}"
     );
-    assert!(log_case1.contains("send-text --match id:30"), "{log_case1}");
 
     // Case 2: KITTY_WINDOW_ID=20 is set, no window exposes self_pid 9999, and
     // NO window has is_self or den_home. Self cannot be ruled out -> fail closed
@@ -1677,6 +1771,24 @@ esac
         !log_case2.contains("send-text") && !log_case2.contains("close-window"),
         "must not issue send-text or close-window when self cannot be ruled out: {log_case2}"
     );
+
+    // Case 3: Once window 10 exposes self_pid 9999 in foreground_processes,
+    // PID metadata confirms self is window 10 (even with stale KITTY_WINDOW_ID=20),
+    // so window 10 is refused while distinct job window 30 is allowed.
+    std::fs::write(&log_file, "")?;
+    std::fs::write(
+        &ls_file,
+        r#"[{"id":1,"tabs":[{"id":2,"windows":[
+          {"id":10,"pid":1111,"cwd":"/tmp/den","title":"den","is_focused":true,"is_self":false,"user_vars":{"den_home":"1"},"foreground_processes":[{"pid":9999,"cmdline":["den"]}]},
+          {"id":30,"pid":3333,"cwd":"/tmp/wt-7","title":"job","is_focused":false,"is_self":false,"user_vars":{},"foreground_processes":[{"pid":3334,"cmdline":["claude","-n","app-pr7"]}]}
+        ]}]}]"#,
+    )?;
+    assert!(ctrl.send_text("10", "never-hit-self").is_err());
+    assert!(ctrl.close_window("10").is_err());
+    ctrl.send_text("30", "safe-target")?;
+    let log_case3 = std::fs::read_to_string(&log_file)?;
+    assert!(!log_case3.contains("id:10"), "{log_case3}");
+    assert!(log_case3.contains("send-text --match id:30"), "{log_case3}");
     Ok(())
 }
 
@@ -1704,6 +1816,8 @@ case "$cmd" in
     printf '%s' "$n" > "{count}"
     if [ "$mode" = "close-during-delay" ] && [ "$n" -ge 2 ]; then
       printf '[{{"id":1,"tabs":[{{"id":2,"windows":[{{"id":10,"pid":4242,"is_self":true,"foreground_processes":[{{"pid":4242,"cmdline":["den"]}}]}}]}}]}}]'
+    elif [ "$mode" = "exit-to-shell-during-delay" ] && [ "$n" -ge 2 ]; then
+      printf '[{{"id":1,"tabs":[{{"id":2,"windows":[{{"id":10,"pid":4242,"is_self":true,"foreground_processes":[{{"pid":4242,"cmdline":["den"]}}]}},{{"id":20,"pid":5000,"cwd":"/tmp/wt-7","is_self":false,"foreground_processes":[{{"pid":5000,"cmdline":["zsh"]}}]}}]}}]}}]'
     else
       printf '[{{"id":1,"tabs":[{{"id":2,"windows":[{{"id":10,"pid":4242,"is_self":true,"foreground_processes":[{{"pid":4242,"cmdline":["den"]}}]}},{{"id":20,"pid":5000,"cwd":"/tmp/wt-7","is_self":false,"foreground_processes":[{{"pid":5001,"cmdline":["claude","-n","app-pr7"]}}]}}]}}]}}]'
     fi
@@ -1757,14 +1871,38 @@ esac
         err.detail
     );
 
-    // 2. Submit RPC fails after paste succeeded.
+    // 2. Job exits to shell during delay after paste succeeded -> refuses to send `\r`.
+    std::fs::write(&log_file, "")?;
     std::fs::write(&ls_count, "0")?;
-    std::fs::write(&mode_file, "fail-submit")?;
+    std::fs::write(&mode_file, "exit-to-shell-during-delay")?;
     let Err(err) = ctrl.send_text("20", "check ci") else {
-        return Err("expected partial paste error when submit RPC failed".into());
+        return Err("expected partial paste error when job exited to shell during delay".into());
     };
     assert!(
         err.detail.contains("delivered but not submitted"),
+        "unexpected error detail: {}",
+        err.detail
+    );
+    assert!(
+        err.detail.contains("foreground process"),
+        "should explain foreground change: {}",
+        err.detail
+    );
+    let exit_log = std::fs::read_to_string(&log_file)?;
+    assert!(
+        !exit_log.contains("STDIN:\r\n"),
+        "must not send CR after foreground process exited to shell: {exit_log:?}"
+    );
+
+    // 3. Submit RPC fails after paste succeeded -> report submit result as unknown.
+    std::fs::write(&ls_count, "0")?;
+    std::fs::write(&mode_file, "fail-submit")?;
+    let Err(err) = ctrl.send_text("20", "check ci") else {
+        return Err("expected uncertain submit error when submit RPC failed".into());
+    };
+    assert!(
+        err.detail
+            .contains("text was delivered; submit result is unknown"),
         "unexpected error detail: {}",
         err.detail
     );
@@ -1804,18 +1942,19 @@ fn real_kitty_send_text_wire_payload_contains_no_stray_enable_word()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::{
         io::{Read, Write},
-        os::unix::net::UnixListener,
-        time::Duration,
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        time::{Duration, Instant},
     };
 
     let env = LaunchEnvironment::from_env(|name| std::env::var_os(name));
-    if env.find("kitty").is_none() {
+    let Some(real_kitty) = env.find("kitty") else {
         return Ok(());
-    }
+    };
 
     let temp = tempfile::tempdir()?;
     let sock_path = temp.path().join("kitty.sock");
     let listener = UnixListener::bind(&sock_path)?;
+    listener.set_nonblocking(true)?;
     let ls_data = serde_json::json!([{
         "id": 1,
         "tabs": [{
@@ -1846,11 +1985,22 @@ fn real_kitty_send_text_wire_payload_contains_no_stray_enable_word()
 
     let server = std::thread::spawn(move || -> Vec<String> {
         let mut captured = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
         // Expect 4 connections: ls, send-text (paste), ls, send-text (\r).
         for _ in 0..4 {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return captured;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return captured,
+                }
             };
+            let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
             let mut buf = [0u8; 8192];
             let mut msg = Vec::new();
@@ -1871,8 +2021,23 @@ fn real_kitty_send_text_wire_payload_contains_no_stray_enable_word()
         captured
     });
 
+    // Isolate the real `kitty` CLI from the user's ~/.config/kitty and any
+    // KITTY_RC_PASSWORD env var without altering production arguments.
+    let isolated_cfg = temp.path().join("empty-kitty-cfg");
+    std::fs::create_dir_all(&isolated_cfg)?;
+    let wrapper_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&wrapper_dir)?;
+    let wrapper_kitty = wrapper_dir.join("kitty");
+    let wrapper_script = format!(
+        "#!/bin/sh\nunset KITTY_RC_PASSWORD\nexport HOME=\"{cfg}\"\nexport XDG_CONFIG_HOME=\"{cfg}\"\nexport KITTY_CONFIG_DIRECTORY=\"{cfg}\"\nexec \"{real}\" \"$@\"\n",
+        cfg = isolated_cfg.display(),
+        real = real_kitty.display(),
+    );
+    std::fs::write(&wrapper_kitty, wrapper_script)?;
+    std::fs::set_permissions(&wrapper_kitty, std::fs::Permissions::from_mode(0o755))?;
+
     let socket_arg = format!("unix:{}", sock_path.display());
-    let path_os = std::env::var_os("PATH");
+    let path_os = Some(wrapper_dir.as_os_str().to_os_string());
     let ctrl = KittyControl::from_lookup(
         |name| match name {
             "KITTY_LISTEN_ON" => Some(socket_arg.clone().into()),

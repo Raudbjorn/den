@@ -24,7 +24,7 @@ use den::{
         BranchStart, JobCheck, LaunchPlan, SessionActivity, SessionStart, WindowCommand,
         WorktreeState, live::infer_outcomes,
     },
-    jobs::{JobKey, JobOutcome, JobOutcomeKind, JobRecord, JobSubject},
+    jobs::{JobKey, JobOutcome, JobOutcomeKind, JobRecord, JobStoreError, JobSubject},
     launcher::{KittyLauncher, LaunchEnvironment, kitty_unavailable_notice_with},
     palette::OXIDE_TRUECOLOR,
     ports::{KittyWindow, LaunchError, Ports, TerminalControl, perform},
@@ -1404,10 +1404,37 @@ fn infer_outcomes_handles_missing_unknown_merged_closed_needs_human_and_coverage
     );
     assert!(inferred.iter().all(|(_, o)| o.recorded_at == ts));
 
-    // Incomplete PullRequests coverage -> never infer outcomes for Missing worktrees.
+    // Incomplete PullRequests coverage -> never infer outcomes even when
+    // state evidence (open PR, NeedsDecision, merged/closed member states) is present.
     let incomplete_obs = ObservationBuilder::new()
         .owner("octo")
         .repo("octo/app")
+        .pull_request(
+            pr("octo/app", 7)
+                .author(ME)
+                .review_body(
+                    101,
+                    "reviewer",
+                    ReviewVerdict::Commented,
+                    support::build::NOW,
+                    true,
+                )
+                .comment(
+                    201,
+                    ME,
+                    support::build::NOW,
+                    "<!-- den:point 101.1 needs-decision -->\nPick A or B?",
+                ),
+        )
+        .pull_request(pr("octo/app", 8).author(ME).changes_requested())
+        .member_state(
+            "octo/app",
+            9,
+            PullRequestState::Merged {
+                merged_at: Some(ts),
+            },
+        )
+        .member_state("octo/app", 10, PullRequestState::Closed)
         .owner_coverage(
             "octo",
             SourceKind::PullRequests,
@@ -1416,9 +1443,19 @@ fn infer_outcomes_handles_missing_unknown_merged_closed_needs_human_and_coverage
             },
         )
         .build();
-    let missing_only = vec![
+    let checks_under_incomplete = vec![
+        JobCheck {
+            job: job(7),
+            state: WorktreeState::Present,
+            activity: Some(SessionActivity::Idle),
+        },
         JobCheck {
             job: job(8),
+            state: WorktreeState::Missing,
+            activity: None,
+        },
+        JobCheck {
+            job: job(9),
             state: WorktreeState::Missing,
             activity: None,
         },
@@ -1428,7 +1465,143 @@ fn infer_outcomes_handles_missing_unknown_merged_closed_needs_human_and_coverage
             activity: None,
         },
     ];
-    assert!(infer_outcomes(&missing_only, &incomplete_obs, &[], ts).is_empty());
+    assert!(infer_outcomes(&checks_under_incomplete, &incomplete_obs, &[], ts).is_empty());
+}
+
+#[test]
+fn infer_outcomes_requires_complete_review_points_and_fresh_issue_or_member_reads() {
+    let ts = now();
+
+    // 1. Truncated comments (`points.complete() == false`) block NeedsHuman.
+    let truncated_points_obs = ObservationBuilder::new()
+        .owner("octo")
+        .repo("octo/app")
+        .pull_request(
+            pr("octo/app", 7)
+                .author(ME)
+                .review_body(
+                    101,
+                    "reviewer",
+                    ReviewVerdict::Commented,
+                    support::build::NOW,
+                    true,
+                )
+                .comment(
+                    201,
+                    ME,
+                    support::build::NOW,
+                    "<!-- den:point 101.1 needs-decision -->\nPick A or B?",
+                )
+                .comments_truncated(),
+        )
+        .build();
+    assert!(
+        infer_outcomes(
+            &[JobCheck {
+                job: job(7),
+                state: WorktreeState::Present,
+                activity: Some(SessionActivity::Idle),
+            }],
+            &truncated_points_obs,
+            &[],
+            ts,
+        )
+        .is_empty(),
+        "incomplete review points must not emit NeedsHuman"
+    );
+
+    // 2. Retained Issue link (Closed or Open) when Issues coverage failed must
+    // NOT finalize Closed or Abandoned; Merged (irreversible) still records.
+    let failed_issues_obs = ObservationBuilder::new()
+        .owner("octo")
+        .repo("octo/app")
+        .issue(
+            issue("octo/app", 1)
+                .linked(
+                    LinkKind::ClosingReference,
+                    "octo/app",
+                    8,
+                    LinkedPrState::Open,
+                )
+                .linked(
+                    LinkKind::ClosingReference,
+                    "octo/app",
+                    10,
+                    LinkedPrState::Closed,
+                )
+                .linked(
+                    LinkKind::ClosingReference,
+                    "octo/app",
+                    9,
+                    LinkedPrState::Merged,
+                ),
+        )
+        .owner_coverage(
+            "octo",
+            SourceKind::Issues,
+            SourceState::Failed {
+                error: "timeout".to_owned(),
+            },
+        )
+        .build();
+    let inferred_issues = infer_outcomes(
+        &[
+            JobCheck {
+                job: job(8),
+                state: WorktreeState::Missing,
+                activity: None,
+            },
+            JobCheck {
+                job: job(9),
+                state: WorktreeState::Missing,
+                activity: None,
+            },
+            JobCheck {
+                job: job(10),
+                state: WorktreeState::Missing,
+                activity: None,
+            },
+        ],
+        &failed_issues_obs,
+        &[],
+        ts,
+    );
+    let kinds: Vec<(&str, JobOutcomeKind)> = inferred_issues
+        .iter()
+        .map(|(k, o)| (k.session.as_str(), o.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![("app-pr9-address-review", JobOutcomeKind::Merged)]
+    );
+
+    // 3. Retained MemberStates Closed/Open when MemberStates coverage failed
+    // must NOT finalize Closed or Abandoned.
+    let failed_members_obs = ObservationBuilder::new()
+        .owner("octo")
+        .repo("octo/app")
+        .member_state("octo/app", 10, PullRequestState::Closed)
+        .owner_coverage(
+            "octo",
+            SourceKind::MemberStates,
+            SourceState::Failed {
+                error: "rate limit".to_owned(),
+            },
+        )
+        .build();
+    assert!(
+        infer_outcomes(
+            &[JobCheck {
+                job: job(10),
+                state: WorktreeState::Missing,
+                activity: None,
+            }],
+            &failed_members_obs,
+            &[],
+            ts,
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -1745,8 +1918,10 @@ fn restored_worktree_before_jobs_checked_is_not_marked_abandoned() {
 }
 
 #[test]
-fn launch_failure_records_failed_job_outcome() {
-    // Reopening a Live Job when kitty fails persists JobOutcomeKind::Failed on its record.
+fn failed_reopen_does_not_mark_live_job_failed_while_fresh_launch_failure_routes_outcome() {
+    // Reopening an existing Live Job when kitty fails shows the failure on the
+    // sheet and MUST NOT emit RecordJobOutcome(Failed) onto the existing Job,
+    // so a later Merged outcome still records cleanly.
     let mut harness = harness_with(|h| {
         live_job(h, 7);
         h.launcher.fail_window("kitty: cannot open display");
@@ -1757,27 +1932,56 @@ fn launch_failure_records_failed_job_outcome() {
     let before = harness.effects.len();
     press(&mut harness, Key::Enter);
 
+    assert_eq!(sheet(&harness).status, LaunchStatus::Failed);
     assert!(
-        harness.effects[before..].iter().any(|e| matches!(
-            e,
-            Effect::RecordJobOutcome { outcome, .. }
-                if outcome.kind == JobOutcomeKind::Failed
-                    && outcome
-                        .detail
-                        .as_deref()
-                        .is_some_and(|d| d.contains("kitty: cannot open display"))
-        )),
-        "expected RecordJobOutcome(Failed): {:?}",
+        messages(sheet(&harness)).contains("kitty: cannot open display"),
+        "{}",
+        messages(sheet(&harness))
+    );
+    assert!(
+        !harness.effects[before..]
+            .iter()
+            .any(|e| matches!(e, Effect::RecordJobOutcome { .. })),
+        "failed reopen must not record terminal Failed outcome: {:?}",
         &harness.effects[before..]
     );
-    let records = harness.jobs.records();
-    let pr7 = records.iter().find(|r| r.session == SESSION_7);
     assert_eq!(
-        pr7.and_then(|r| r.outcome.as_ref()).map(|o| o.kind),
-        Some(JobOutcomeKind::Failed)
+        harness
+            .jobs
+            .records()
+            .iter()
+            .find(|r| r.session == SESSION_7)
+            .and_then(|r| r.outcome.as_ref()),
+        None
     );
 
-    // Fresh launch failure also routes through Effect::RecordJobOutcome(Failed)
+    // Later, once PR 7 merges and its worktree is gone, Merged still records.
+    press(&mut harness, Key::Esc);
+    harness.workspace.remove_existing(&worktree(7));
+    harness.workspace.unregister_worktree(CLONE, &worktree(7));
+    harness.answer(Ok(ObservationBuilder::new()
+        .owner("octo")
+        .repo("octo/app")
+        .issue(issue("octo/app", 1).linked(
+            LinkKind::ClosingReference,
+            "octo/app",
+            7,
+            LinkedPrState::Merged,
+        ))
+        .build()));
+    press(&mut harness, Key::Char('r'));
+    assert_eq!(
+        harness
+            .jobs
+            .records()
+            .iter()
+            .find(|r| r.session == SESSION_7)
+            .and_then(|r| r.outcome.as_ref())
+            .map(|o| o.kind),
+        Some(JobOutcomeKind::Merged)
+    );
+
+    // Fresh launch failure still routes through Effect::RecordJobOutcome(Failed)
     // without inventing a Job record in the store.
     let mut fresh = harness_with(|h| {
         h.launcher.fail_window("kitty: cannot open display");
@@ -1795,6 +1999,41 @@ fn launch_failure_records_failed_job_outcome() {
         &fresh.effects[before_fresh..]
     );
     assert!(fresh.jobs.records().is_empty());
+}
+
+#[test]
+fn transient_update_outcome_failure_clears_dedup_and_retries_on_next_refresh() {
+    let mut harness = harness_with(|h| {
+        h.jobs.holding(job(8));
+        h.jobs.fail_next_update_outcome(JobStoreError::Write {
+            path: PathBuf::from("/tmp/jobs.json"),
+            detail: "lock busy".to_owned(),
+        });
+    });
+    // First attempt failed -> outcome not persisted yet.
+    assert_eq!(
+        harness
+            .jobs
+            .records()
+            .iter()
+            .find(|r| r.session == "app-pr8-address-review")
+            .and_then(|r| r.outcome.as_ref()),
+        None
+    );
+
+    // Next refresh retries recording the outcome now that the transient error cleared.
+    harness.answer(Ok(observation().build()));
+    press(&mut harness, Key::Char('r'));
+    assert_eq!(
+        harness
+            .jobs
+            .records()
+            .iter()
+            .find(|r| r.session == "app-pr8-address-review")
+            .and_then(|r| r.outcome.as_ref())
+            .map(|o| o.kind),
+        Some(JobOutcomeKind::Abandoned)
+    );
 }
 
 #[test]
@@ -2087,13 +2326,56 @@ fn kitty_remote_control_fails_closed_on_missing_or_stale_window_and_unset_contro
     );
     assert!(control.focused().is_empty());
 
-    // 3. When a window matches, Effect::SendJobText sends to that exact window.
+    // 3. A window matching only by cwd (no verified Claude session) is allowed
+    // for FocusJobWindow, but REFUSED by SendJobText so unrelated shells are
+    // never steered.
     control.set_windows(vec![KittyWindow {
         id: 42,
         title: "pr7".to_owned(),
         is_focused: false,
         cwd: Some(worktree(7).into()),
-        foreground_cmdlines: Vec::new(),
+        foreground_cmdlines: vec![vec!["zsh".to_owned()]],
+    }]);
+    let send_cwd_only = perform(
+        &Effect::SendJobText {
+            session: SESSION_7.to_owned(),
+            worktree: worktree(7).into(),
+            text: "never steer shell".to_owned(),
+        },
+        &test_ports,
+    );
+    assert!(
+        matches!(
+            send_cwd_only.as_slice(),
+            [Event::Notice { message }] if message.contains("No open Kitty window")
+        ),
+        "{send_cwd_only:?}"
+    );
+    assert!(control.sent_text().is_empty());
+    assert!(
+        perform(
+            &Effect::FocusJobWindow {
+                session: SESSION_7.to_owned(),
+                worktree: worktree(7).into(),
+            },
+            &test_ports,
+        )
+        .is_empty()
+    );
+    assert_eq!(control.focused(), vec!["42"]);
+
+    // 4. When a window has a verified Claude session match, Effect::SendJobText
+    // sends to that exact window.
+    control.set_windows(vec![KittyWindow {
+        id: 42,
+        title: "pr7".to_owned(),
+        is_focused: false,
+        cwd: Some(worktree(7).into()),
+        foreground_cmdlines: vec![vec![
+            "claude".to_owned(),
+            "-n".to_owned(),
+            SESSION_7.to_owned(),
+        ]],
     }]);
     let send_ok = perform(
         &Effect::SendJobText {
@@ -2108,7 +2390,6 @@ fn kitty_remote_control_fails_closed_on_missing_or_stale_window_and_unset_contro
         control.sent_text(),
         vec![("42".to_owned(), "please check ci".to_owned())]
     );
-
     // 4. When terminal_control is None (KITTY_LISTEN_ON unset), pressing `w` in
     // SheetState::LiveJob produces Event::Notice surfaced on the launch sheet.
     let mut harness = harness_with(|h| live_job(h, 7));
@@ -2352,5 +2633,115 @@ fn kitty_notice_distinguishes_missing_kitty_binary_from_unset_listen_on_and_part
                     && message.contains("Steering incomplete")
         ),
         "{partial_events:?}"
+    );
+}
+
+#[test]
+fn steering_draft_recovers_on_pre_delivery_failure_but_not_after_paste() {
+    // 1. Pre-delivery failure (no matching Kitty window) restores the steering
+    // draft so pressing `s` reopens it for retry once the window is available.
+    let control = Arc::new(FakeTerminalControl::with_windows(Vec::new()));
+    let mut harness = harness_with(|h| live_job(h, 7)).with_terminal_control(control.clone());
+    select(&mut harness, 7);
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::LiveJob);
+
+    press(&mut harness, Key::Char('s'));
+    for ch in "rerun failing check".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    press(&mut harness, Key::Enter);
+    assert!(control.sent_text().is_empty());
+    assert!(
+        messages(sheet(&harness)).contains("No open Kitty window"),
+        "{}",
+        messages(sheet(&harness))
+    );
+    // Draft was restored onto the sheet (non-editing until `s` is pressed).
+    let retained = sheet(&harness)
+        .prompt
+        .as_ref()
+        .expect("unsent draft should be retained on pre-delivery failure");
+    assert_eq!(retained.text, "rerun failing check");
+    assert!(!retained.editing);
+
+    // Once the Job's Kitty window exists, pressing `s` then `Enter` sends the
+    // recovered draft without retyping, and clears it on success.
+    control.set_windows(vec![KittyWindow {
+        id: 42,
+        title: "claude".to_owned(),
+        is_focused: false,
+        cwd: Some(worktree(7).into()),
+        foreground_cmdlines: vec![vec![
+            "claude".to_owned(),
+            "-n".to_owned(),
+            SESSION_7.to_owned(),
+        ]],
+    }]);
+    press(&mut harness, Key::Char('s'));
+    assert_eq!(
+        sheet(&harness)
+            .prompt
+            .as_ref()
+            .map(|p| (p.text.as_str(), p.editing)),
+        Some(("rerun failing check", true))
+    );
+    press(&mut harness, Key::Enter);
+    assert_eq!(
+        control.sent_text(),
+        vec![("42".to_owned(), "rerun failing check".to_owned())]
+    );
+    assert!(sheet(&harness).prompt.is_none());
+
+    // 2. Post-paste partial failure MUST NOT restore the draft (never encourage
+    // blindly double-pasting after text was already delivered).
+    struct UnknownSubmitControl;
+    impl TerminalControl for UnknownSubmitControl {
+        fn list_windows(&self) -> Result<Vec<KittyWindow>, LaunchError> {
+            Ok(vec![KittyWindow {
+                id: 42,
+                title: "claude".to_owned(),
+                is_focused: false,
+                cwd: Some(worktree(7).into()),
+                foreground_cmdlines: vec![vec![
+                    "claude".to_owned(),
+                    "-n".to_owned(),
+                    SESSION_7.to_owned(),
+                ]],
+            }])
+        }
+        fn focus_window(&self, _win_id: &str) -> Result<(), LaunchError> {
+            Ok(())
+        }
+        fn get_window_text(&self, _win_id: &str) -> Result<String, LaunchError> {
+            Ok(String::new())
+        }
+        fn send_text(&self, win_id: &str, _text: &str) -> Result<(), LaunchError> {
+            Err(LaunchError {
+                operation: format!("send text to kitty window {win_id}"),
+                detail: "text was delivered; submit result is unknown (timeout): inspect window 42 before pressing Enter".to_owned(),
+            })
+        }
+        fn close_window(&self, _win_id: &str) -> Result<(), LaunchError> {
+            Ok(())
+        }
+    }
+    let mut post_paste =
+        harness_with(|h| live_job(h, 7)).with_terminal_control(Arc::new(UnknownSubmitControl));
+    select(&mut post_paste, 7);
+    press(&mut post_paste, Key::Char('c'));
+    press(&mut post_paste, Key::Char('s'));
+    for ch in "do not double paste".chars() {
+        press(&mut post_paste, Key::Char(ch));
+    }
+    press(&mut post_paste, Key::Enter);
+    assert!(
+        messages(sheet(&post_paste)).contains("Steering incomplete"),
+        "{}",
+        messages(sheet(&post_paste))
+    );
+    assert!(
+        sheet(&post_paste).prompt.is_none(),
+        "post-paste failure must not restore draft for blind resend"
     );
 }

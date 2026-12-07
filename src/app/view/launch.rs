@@ -128,11 +128,11 @@ pub fn build(sheet: &Sheet) -> LaunchSheet {
                 }
             };
             view.fields = job_fields(check);
-            if sheet.editing {
+            if sheet.editing || !sheet.prompt.text().is_empty() {
                 view.prompt = Some(PromptField {
                     text: sheet.prompt.text(),
                     cursor: sheet.prompt.cursor(),
-                    editing: true,
+                    editing: sheet.editing,
                 });
             }
             view.messages.push(message(

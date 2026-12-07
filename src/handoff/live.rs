@@ -306,6 +306,19 @@ enum ObservedPrState {
     Open,
 }
 
+fn source_not_incomplete(observation: &Observation, repo: &RepoId, kind: SourceKind) -> bool {
+    observation
+        .coverage
+        .applicable_to_repo(repo)
+        .into_iter()
+        .all(|entry| match &entry.source {
+            Source::Owner { kind: k, .. } | Source::Repo { kind: k, .. } if *k == kind => {
+                entry.state.is_complete()
+            }
+            _ => true,
+        })
+}
+
 fn observed_pr_state(
     observation: &Observation,
     repo: &RepoId,
@@ -316,22 +329,42 @@ fn observed_pr_state(
         .iter()
         .find(|m| m.pr.repo.same(repo) && m.pr.number == number)
     {
-        return Some(match member.state {
-            PullRequestState::Merged { .. } => ObservedPrState::Merged,
-            PullRequestState::Closed => ObservedPrState::Closed,
-            PullRequestState::Open => ObservedPrState::Open,
-        });
+        match member.state {
+            PullRequestState::Merged { .. } => return Some(ObservedPrState::Merged),
+            PullRequestState::Closed
+                if observation
+                    .coverage
+                    .read_completely(&member.pr.repo, SourceKind::MemberStates) =>
+            {
+                return Some(ObservedPrState::Closed);
+            }
+            PullRequestState::Open
+                if observation
+                    .coverage
+                    .read_completely(&member.pr.repo, SourceKind::MemberStates) =>
+            {
+                return Some(ObservedPrState::Open);
+            }
+            PullRequestState::Closed | PullRequestState::Open => {}
+        }
     }
     let mut linked_state = None;
     for issue in &observation.issues {
+        let issue_read_complete = observation
+            .coverage
+            .read_completely(&issue.repo, SourceKind::Issues)
+            && source_not_incomplete(observation, &issue.repo, SourceKind::IssueDetails);
         for link in &issue.linked_prs {
             if link.repo.same(repo) && link.number == number {
                 match link.state {
                     LinkedPrState::Merged => return Some(ObservedPrState::Merged),
-                    LinkedPrState::Closed => linked_state = Some(ObservedPrState::Closed),
-                    LinkedPrState::Open => {
+                    LinkedPrState::Closed if issue_read_complete => {
+                        linked_state = Some(ObservedPrState::Closed);
+                    }
+                    LinkedPrState::Open if issue_read_complete => {
                         linked_state.get_or_insert(ObservedPrState::Open);
                     }
+                    LinkedPrState::Closed | LinkedPrState::Open => {}
                 }
             }
         }
@@ -377,7 +410,12 @@ pub fn infer_outcomes(
                 JobSubject::GitHub(WorkItemId::PullRequest { repo, number }),
                 WorktreeState::Present,
             ) => {
-                if check.activity != Some(SessionActivity::Idle) {
+                if check.activity != Some(SessionActivity::Idle)
+                    || !observation
+                        .coverage
+                        .read_completely(repo, SourceKind::PullRequests)
+                    || !source_not_incomplete(observation, repo, SourceKind::PullRequestDetails)
+                {
                     None
                 } else {
                     let open_pr = observation
@@ -391,18 +429,18 @@ pub fn infer_outcomes(
                             &observation.viewer.login,
                             legacy_marker_prefixes,
                         );
-                        points
-                            .points
-                            .iter()
-                            .any(|p| p.state == PointState::NeedsDecision)
-                            .then(|| JobOutcome {
-                                kind: JobOutcomeKind::NeedsHuman,
-                                recorded_at: now,
-                                detail: Some(
-                                    "session is idle with review points needing a decision"
-                                        .to_owned(),
-                                ),
-                            })
+                        (points.complete()
+                            && points
+                                .points
+                                .iter()
+                                .any(|p| p.state == PointState::NeedsDecision))
+                        .then(|| JobOutcome {
+                            kind: JobOutcomeKind::NeedsHuman,
+                            recorded_at: now,
+                            detail: Some(
+                                "session is idle with review points needing a decision".to_owned(),
+                            ),
+                        })
                     })
                 }
             }
