@@ -10,7 +10,7 @@ mod support;
 
 use den::{
     app::{
-        Effect, Event, Key,
+        Effect, Event, Key, SteeringId,
         view_model::{
             JobActivity, JobActivityLine, JobMarker, LaunchSheet, LaunchStatus, Overlay, ViewModel,
         },
@@ -18,13 +18,16 @@ use den::{
     config::Config,
     domain::{
         NextStep, RepoId, SourceKind, SourceState, WorkItemId,
-        facts::{LinkKind, LinkedPrState, PullRequestState, ReviewVerdict},
+        facts::{LinkKind, LinkedPrState, PullRequestRef, PullRequestState, ReviewVerdict},
     },
     handoff::{
         BranchStart, JobCheck, LaunchPlan, SessionActivity, SessionStart, WindowCommand,
         WorktreeState, live::infer_outcomes,
     },
-    jobs::{JobKey, JobOutcome, JobOutcomeKind, JobRecord, JobStoreError, JobSubject},
+    jobs::{
+        JobKey, JobOutcome, JobOutcomeKind, JobRecord, JobStoreError, JobSubject, LandedMember,
+        LandingGroupSubject,
+    },
     launcher::{KittyLauncher, LaunchEnvironment, kitty_unavailable_notice_with},
     palette::OXIDE_TRUECOLOR,
     ports::{KittyWindow, LaunchError, Ports, TerminalControl, perform},
@@ -1981,24 +1984,61 @@ fn failed_reopen_does_not_mark_live_job_failed_while_fresh_launch_failure_routes
         Some(JobOutcomeKind::Merged)
     );
 
-    // Fresh launch failure still routes through Effect::RecordJobOutcome(Failed)
-    // without inventing a Job record in the store.
+    // Fresh launch failure at OpenWindow persists a Failed JobRecord and is NOT
+    // treated as a Live Job on subsequent `c` or in the list marker.
     let mut fresh = harness_with(|h| {
         h.launcher.fail_window("kitty: cannot open display");
     });
     select(&mut fresh, 8);
     press(&mut fresh, Key::Char('c'));
-    let before_fresh = fresh.effects.len();
     press(&mut fresh, Key::Enter);
-    assert!(
-        fresh.effects[before_fresh..].iter().any(|e| matches!(
-            e,
-            Effect::RecordJobOutcome { outcome, .. } if outcome.kind == JobOutcomeKind::Failed
-        )),
-        "expected RecordJobOutcome(Failed) on fresh launch failure: {:?}",
-        &fresh.effects[before_fresh..]
+    assert_eq!(sheet(&fresh).status, LaunchStatus::Failed);
+    let records = fresh.jobs.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].outcome.as_ref().map(|o| o.kind),
+        Some(JobOutcomeKind::Failed)
     );
-    assert!(fresh.jobs.records().is_empty());
+    assert!(
+        records[0]
+            .outcome
+            .as_ref()
+            .and_then(|o| o.detail.as_deref())
+            .is_some_and(|d| d.contains("kitty: cannot open display")),
+        "{:?}",
+        records[0].outcome
+    );
+    assert_ne!(
+        marker(&fresh.view, 8),
+        Some(JobMarker::Live),
+        "failed launch must not appear as a Live Job"
+    );
+    press(&mut fresh, Key::Esc);
+    press(&mut fresh, Key::Char('c'));
+    assert_ne!(
+        sheet(&fresh).status,
+        LaunchStatus::LiveJob,
+        "subsequent `c` must not treat failed launch as a Live Job"
+    );
+
+    // Fresh launch failure at AddWorktree persists Failed and next `c` is Ready (not LiveJob).
+    let mut add_fail = harness_with(|h| {
+        h.workspace
+            .fail("add_worktree", "fatal: could not create worktree");
+    });
+    select(&mut add_fail, 8);
+    press(&mut add_fail, Key::Char('c'));
+    press(&mut add_fail, Key::Enter);
+    assert_eq!(sheet(&add_fail).status, LaunchStatus::Failed);
+    let add_records = add_fail.jobs.records();
+    assert_eq!(add_records.len(), 1, "{add_records:?}");
+    assert_eq!(
+        add_records[0].outcome.as_ref().map(|o| o.kind),
+        Some(JobOutcomeKind::Failed)
+    );
+    press(&mut add_fail, Key::Esc);
+    press(&mut add_fail, Key::Char('c'));
+    assert_eq!(sheet(&add_fail).status, LaunchStatus::Ready);
 }
 
 #[test]
@@ -2282,19 +2322,21 @@ fn kitty_remote_control_fails_closed_on_missing_or_stale_window_and_unset_contro
         cwd: Some(PathBuf::from("/tmp/other")),
         foreground_cmdlines: vec![vec!["bash".to_owned()]],
     }]));
-    assert!(control.send_text("42", "hello").is_err());
+    assert!(control.send_text("42", SESSION_7, "hello").is_err());
     assert!(control.focus_window("42").is_err());
     assert!(control.sent_text().is_empty());
     assert!(control.focused().is_empty());
 
-    // 2. Effect::SendJobText and Effect::FocusJobWindow fail closed with Event::Notice
-    // when no window matches, without touching unrelated window 99.
+    // 2. Effect::SendJobText fails closed with pre-delivery Event::SteeringFinished
+    // and Effect::FocusJobWindow fails closed with Event::Notice when no window
+    // matches, without touching unrelated window 99.
     let test_ports = Ports {
         terminal_control: Some(control.clone()),
         ..ports(Arc::new(FakeGitHub::default()), now())
     };
     let send_missing = perform(
         &Effect::SendJobText {
+            id: SteeringId(1),
             session: SESSION_7.to_owned(),
             worktree: worktree(7).into(),
             text: "do not deliver".to_owned(),
@@ -2304,7 +2346,11 @@ fn kitty_remote_control_fails_closed_on_missing_or_stale_window_and_unset_contro
     assert!(
         matches!(
             send_missing.as_slice(),
-            [Event::Notice { message }] if message.contains("No open Kitty window")
+            [Event::SteeringFinished {
+                id: SteeringId(1),
+                error: Some(message),
+                pre_delivery: true,
+            }] if message.contains("No open Kitty window")
         ),
         "{send_missing:?}"
     );
@@ -2338,6 +2384,7 @@ fn kitty_remote_control_fails_closed_on_missing_or_stale_window_and_unset_contro
     }]);
     let send_cwd_only = perform(
         &Effect::SendJobText {
+            id: SteeringId(2),
             session: SESSION_7.to_owned(),
             worktree: worktree(7).into(),
             text: "never steer shell".to_owned(),
@@ -2347,11 +2394,14 @@ fn kitty_remote_control_fails_closed_on_missing_or_stale_window_and_unset_contro
     assert!(
         matches!(
             send_cwd_only.as_slice(),
-            [Event::Notice { message }] if message.contains("No open Kitty window")
+            [Event::SteeringFinished {
+                id: SteeringId(2),
+                error: Some(message),
+                pre_delivery: true,
+            }] if message.contains("No open Kitty window")
         ),
         "{send_cwd_only:?}"
     );
-    assert!(control.sent_text().is_empty());
     assert!(
         perform(
             &Effect::FocusJobWindow {
@@ -2379,13 +2429,21 @@ fn kitty_remote_control_fails_closed_on_missing_or_stale_window_and_unset_contro
     }]);
     let send_ok = perform(
         &Effect::SendJobText {
+            id: SteeringId(3),
             session: SESSION_7.to_owned(),
             worktree: worktree(7).into(),
             text: "please check ci".to_owned(),
         },
         &test_ports,
     );
-    assert!(send_ok.is_empty(), "{send_ok:?}");
+    assert_eq!(
+        send_ok,
+        vec![Event::SteeringFinished {
+            id: SteeringId(3),
+            error: None,
+            pre_delivery: false,
+        }]
+    );
     assert_eq!(
         control.sent_text(),
         vec![("42".to_owned(), "please check ci".to_owned())]
@@ -2515,7 +2573,7 @@ fn steer_live_job_from_live_job_sheet_emits_send_job_text_and_delivers_text() {
     assert!(
         harness.effects[before..].iter().any(|e| matches!(
             e,
-            Effect::SendJobText { session, worktree: wt, text }
+            Effect::SendJobText { session, worktree: wt, text, .. }
                 if session == SESSION_7
                     && wt == &PathBuf::from(worktree(7))
                     && text == "please rerun clippy"
@@ -2535,6 +2593,7 @@ fn kitty_notice_distinguishes_missing_kitty_binary_from_unset_listen_on_and_part
     // perform reports `not on PATH` rather than misleadingly claiming KITTY_LISTEN_ON is unset.
     let missing_kitty_launcher = Arc::new(KittyLauncher::new(LaunchEnvironment {
         in_kitty: true,
+        kitty_listen_on: None,
         wayland: false,
         x11: false,
         path: vec![PathBuf::from("/nonexistent-den-kitty-path")],
@@ -2546,6 +2605,7 @@ fn kitty_notice_distinguishes_missing_kitty_binary_from_unset_listen_on_and_part
     };
     let events = perform(
         &Effect::SendJobText {
+            id: SteeringId(10),
             session: SESSION_7.to_owned(),
             worktree: worktree(7).into(),
             text: "ping".to_owned(),
@@ -2555,9 +2615,12 @@ fn kitty_notice_distinguishes_missing_kitty_binary_from_unset_listen_on_and_part
     assert!(
         matches!(
             events.as_slice(),
-            [Event::Notice { message }]
-                if message.contains("not on PATH")
-                    && !message.contains("KITTY_LISTEN_ON is unset")
+            [Event::SteeringFinished {
+                id: SteeringId(10),
+                error: Some(message),
+                pre_delivery: true,
+            }] if message.contains("not on PATH")
+                && !message.contains("KITTY_LISTEN_ON is unset")
         ),
         "{events:?}"
     );
@@ -2602,7 +2665,12 @@ fn kitty_notice_distinguishes_missing_kitty_binary_from_unset_listen_on_and_part
         fn get_window_text(&self, _win_id: &str) -> Result<String, LaunchError> {
             Ok(String::new())
         }
-        fn send_text(&self, win_id: &str, _text: &str) -> Result<(), LaunchError> {
+        fn send_text(
+            &self,
+            win_id: &str,
+            _expected_session: &str,
+            _text: &str,
+        ) -> Result<(), LaunchError> {
             Err(LaunchError {
                 operation: format!("send text to kitty window {win_id}"),
                 detail: "text was delivered but not submitted (kitty window 42 is no longer open)"
@@ -2619,6 +2687,7 @@ fn kitty_notice_distinguishes_missing_kitty_binary_from_unset_listen_on_and_part
     };
     let partial_events = perform(
         &Effect::SendJobText {
+            id: SteeringId(11),
             session: SESSION_7.to_owned(),
             worktree: worktree(7).into(),
             text: "check ci".to_owned(),
@@ -2628,9 +2697,12 @@ fn kitty_notice_distinguishes_missing_kitty_binary_from_unset_listen_on_and_part
     assert!(
         matches!(
             partial_events.as_slice(),
-            [Event::Notice { message }]
-                if message.contains("delivered but not submitted")
-                    && message.contains("Steering incomplete")
+            [Event::SteeringFinished {
+                id: SteeringId(11),
+                error: Some(message),
+                pre_delivery: false,
+            }] if message.contains("delivered but not submitted")
+                && message.contains("Steering incomplete")
         ),
         "{partial_events:?}"
     );
@@ -2716,7 +2788,12 @@ fn steering_draft_recovers_on_pre_delivery_failure_but_not_after_paste() {
         fn get_window_text(&self, _win_id: &str) -> Result<String, LaunchError> {
             Ok(String::new())
         }
-        fn send_text(&self, win_id: &str, _text: &str) -> Result<(), LaunchError> {
+        fn send_text(
+            &self,
+            win_id: &str,
+            _expected_session: &str,
+            _text: &str,
+        ) -> Result<(), LaunchError> {
             Err(LaunchError {
                 operation: format!("send text to kitty window {win_id}"),
                 detail: "text was delivered; submit result is unknown (timeout): inspect window 42 before pressing Enter".to_owned(),
@@ -2743,5 +2820,302 @@ fn steering_draft_recovers_on_pre_delivery_failure_but_not_after_paste() {
     assert!(
         sheet(&post_paste).prompt.is_none(),
         "post-paste failure must not restore draft for blind resend"
+    );
+}
+
+#[test]
+fn switching_fork_target_back_to_live_job_clears_launch_prompt_before_steer() {
+    const FORK_CLONE: &str = "/home/me/dev/fork";
+    const FORK_WT: &str = "/home/me/dev/fork/.claude/worktrees/feat_issue-9";
+    let fork_repo = RepoId::new("octo", "fork");
+    let issue_item = WorkItemId::Issue {
+        repo: fork_repo.clone(),
+        number: 9,
+    };
+    let existing_job = JobRecord {
+        subject: JobSubject::GitHub(issue_item.clone()),
+        next_step: NextStep::Implement,
+        target: fork_repo,
+        main_clone: FORK_CLONE.into(),
+        worktree: FORK_WT.into(),
+        branch: "feat_issue-9".to_owned(),
+        session: "fork-issue9-implement".to_owned(),
+        launched_at: now(),
+        permission_mode: None,
+        outcome: None,
+    };
+    let obs = ObservationBuilder::new()
+        .owner("octo")
+        .fork("octo/fork", Some("upstream/fork"))
+        .issue(issue("octo/fork", 9).assignee(ME))
+        .build();
+    let fork_config = Config {
+        owners: vec!["octo".to_owned()],
+        main_clone_root: Some(PathBuf::from(ROOT)),
+        main_clones: BTreeMap::new(),
+        linear: Vec::new(),
+        skips: den::domain::Skips::default(),
+        screenshot_repos: Vec::new(),
+        merge_methods: den::domain::MergeMethods::default(),
+        refresh_interval_secs: None,
+        legacy_marker_prefixes: Vec::new(),
+    };
+    let mut harness = Harness::new(Ok(fork_config));
+    harness.workspace.add_clone(
+        FORK_CLONE,
+        &[
+            ("origin", "git@github.com:octo/fork.git"),
+            ("upstream", "git@github.com:upstream/fork.git"),
+        ],
+    );
+    harness
+        .workspace
+        .set_remote_head(FORK_CLONE, "origin", "main", HEAD_7);
+    harness
+        .workspace
+        .set_remote_head(FORK_CLONE, "upstream", "main", HEAD_7);
+    harness.workspace.add_existing(FORK_WT);
+    harness
+        .workspace
+        .register_worktree(FORK_CLONE, FORK_WT, Some("feat_issue-9"));
+    harness.jobs.holding(existing_job);
+    harness.answer(Ok(obs));
+    harness.start();
+
+    // 1. Open launch sheet -> finds LiveJob.
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::LiveJob);
+
+    // 2. Press `f` to start fresh -> Ready with launch prompt; edit the launch prompt.
+    press(&mut harness, Key::Char('f'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::Ready);
+    press(&mut harness, Key::Char('e'));
+    for ch in " FRESH_EDIT".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    press(&mut harness, Key::Esc);
+    let edited_launch_prompt = sheet(&harness)
+        .prompt
+        .as_ref()
+        .expect("fresh launch prompt")
+        .text
+        .clone();
+    assert!(edited_launch_prompt.ends_with(" FRESH_EDIT"));
+
+    // 3. Press `u` to switch target -> re-inspection finds the existing LiveJob again.
+    press(&mut harness, Key::Char('u'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::LiveJob);
+    assert!(
+        sheet(&harness).prompt.is_none(),
+        "entering LiveJob must clear any launch prompt: {:?}",
+        sheet(&harness).prompt
+    );
+
+    // 4. Press `s` to steer -> editor starts empty (never pre-filled with the launch prompt).
+    press(&mut harness, Key::Char('s'));
+    let steer_prompt = sheet(&harness)
+        .prompt
+        .as_ref()
+        .expect("steering editor active");
+    assert!(steer_prompt.editing);
+    assert_eq!(
+        steer_prompt.text, "",
+        "steering editor must start empty, not carry launch instructions"
+    );
+    press(&mut harness, Key::Esc);
+
+    // 5. Saved fresh-launch edits remain intact if the user chooses `f` again.
+    press(&mut harness, Key::Char('f'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::Ready);
+    assert_eq!(
+        sheet(&harness).prompt.as_ref().map(|p| p.text.as_str()),
+        Some(edited_launch_prompt.as_str())
+    );
+}
+
+#[test]
+fn steering_draft_ignores_unrelated_notices_and_correlates_by_submission_id() {
+    let mut harness = harness_with(|h| live_job(h, 7));
+    select(&mut harness, 7);
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::LiveJob);
+
+    // (a) Submit steering A without settling its SendJobText yet.
+    press(&mut harness, Key::Char('s'));
+    for ch in "draft A".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    let effects_a = harness.key(Key::Enter);
+    let id_a = effects_a
+        .iter()
+        .find_map(|e| match e {
+            Effect::SendJobText { id, text, .. } if text == "draft A" => Some(*id),
+            _ => None,
+        })
+        .expect("expected SendJobText for draft A");
+
+    // An unrelated focus-failure Notice while steering A is in flight must NOT
+    // touch pending_steering or restore anything early.
+    harness.send(Event::Notice {
+        message: "No open Kitty window found for Job focus-other".to_owned(),
+    });
+    assert!(sheet(&harness).prompt.is_none());
+
+    // When steering A's own pre-delivery failure arrives, draft A IS still restored.
+    harness.send(Event::SteeringFinished {
+        id: id_a,
+        error: Some("No open Kitty window found for Job".to_owned()),
+        pre_delivery: true,
+    });
+    assert_eq!(
+        sheet(&harness).prompt.as_ref().map(|p| p.text.as_str()),
+        Some("draft A")
+    );
+
+    // (b) Submit steering A2, then before A2 finishes submit steering B.
+    // Clear the restored draft by opening `s`, cancelling with Esc, then submitting fresh A2.
+    press(&mut harness, Key::Char('s'));
+    press(&mut harness, Key::Esc);
+    press(&mut harness, Key::Char('s'));
+    for ch in "submission A2".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    let effects_a2 = harness.key(Key::Enter);
+    let id_a2 = effects_a2
+        .iter()
+        .find_map(|e| match e {
+            Effect::SendJobText { id, text, .. } if text == "submission A2" => Some(*id),
+            _ => None,
+        })
+        .expect("expected SendJobText for A2");
+
+    press(&mut harness, Key::Char('s'));
+    for ch in "submission B".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    let effects_b = harness.key(Key::Enter);
+    let id_b = effects_b
+        .iter()
+        .find_map(|e| match e {
+            Effect::SendJobText { id, text, .. } if text == "submission B" => Some(*id),
+            _ => None,
+        })
+        .expect("expected SendJobText for B");
+    assert_ne!(id_a2, id_b);
+
+    // Stale pre-delivery failure for A2 must NOT restore A2 over B or clear B's pending draft.
+    harness.send(Event::SteeringFinished {
+        id: id_a2,
+        error: Some("No open Kitty window found for Job".to_owned()),
+        pre_delivery: true,
+    });
+    assert!(
+        sheet(&harness).prompt.is_none(),
+        "stale A2 failure must not restore A2 while B is pending: {:?}",
+        sheet(&harness).prompt
+    );
+
+    // Stale EffectRejected for A2 must also NOT clobber B.
+    harness.send(Event::EffectRejected {
+        effect: Box::new(Effect::SendJobText {
+            id: id_a2,
+            session: SESSION_7.to_owned(),
+            worktree: worktree(7).into(),
+            text: "submission A2".to_owned(),
+        }),
+        reason: "busy".to_owned(),
+    });
+    assert!(sheet(&harness).prompt.is_none());
+
+    // Now B fails pre-delivery -> restores B (not A2).
+    harness.send(Event::SteeringFinished {
+        id: id_b,
+        error: Some("No open Kitty window found for Job".to_owned()),
+        pre_delivery: true,
+    });
+    assert_eq!(
+        sheet(&harness).prompt.as_ref().map(|p| p.text.as_str()),
+        Some("submission B")
+    );
+}
+
+#[test]
+fn infer_outcomes_prefers_explicit_merged_state_over_earlier_open_pr_listing() {
+    let ts = now();
+    // PR 9 appears BOTH in `pull_requests` (fetched earlier in the survey while
+    // still open) AND as `Merged` in `member_states` (fetched later).
+    // PR 10 appears BOTH in `pull_requests` AND as `LinkedPrState::Merged` on an issue.
+    let obs = ObservationBuilder::new()
+        .owner("octo")
+        .repo("octo/app")
+        .pull_request(pr("octo/app", 9).author(ME).changes_requested())
+        .member_state(
+            "octo/app",
+            9,
+            PullRequestState::Merged {
+                merged_at: Some(ts),
+            },
+        )
+        .pull_request(pr("octo/app", 10).author(ME).changes_requested())
+        .issue(issue("octo/app", 1).linked(
+            LinkKind::ClosingReference,
+            "octo/app",
+            10,
+            LinkedPrState::Merged,
+        ))
+        .build();
+
+    let land_job = JobRecord {
+        subject: JobSubject::LandingGroup(LandingGroupSubject {
+            issue: WorkItemId::Issue {
+                repo: RepoId::new("octo", "app"),
+                number: 1,
+            },
+            identifier: "TEAM-1".to_owned(),
+            members: vec![LandedMember {
+                pr: PullRequestRef::new(RepoId::new("octo", "app"), 9),
+                head: HEAD_7.to_owned(),
+            }],
+        }),
+        next_step: NextStep::Land,
+        target: RepoId::new("octo", "app"),
+        main_clone: CLONE.into(),
+        worktree: format!("{WORKTREES}/land-team-1").into(),
+        branch: "feature-9".to_owned(),
+        session: "team-1-land".to_owned(),
+        launched_at: ts,
+        permission_mode: None,
+        outcome: None,
+    };
+
+    let checks = vec![
+        JobCheck {
+            job: job(9),
+            state: WorktreeState::Missing,
+            activity: None,
+        },
+        JobCheck {
+            job: job(10),
+            state: WorktreeState::Missing,
+            activity: None,
+        },
+        JobCheck {
+            job: land_job,
+            state: WorktreeState::Missing,
+            activity: None,
+        },
+    ];
+    let inferred = infer_outcomes(&checks, &obs, &[], ts);
+    let kinds: Vec<(&str, JobOutcomeKind)> = inferred
+        .iter()
+        .map(|(k, o)| (k.session.as_str(), o.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("app-pr9-address-review", JobOutcomeKind::Merged),
+            ("app-pr10-address-review", JobOutcomeKind::Merged),
+            ("team-1-land", JobOutcomeKind::Merged),
+        ]
     );
 }

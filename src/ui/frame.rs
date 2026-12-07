@@ -119,7 +119,7 @@ pub fn overlay_area(view: &ViewModel, area: Rect) -> Option<Rect> {
 }
 
 /// The launch sheet: centred over the header and body (the footer shows its keys).
-fn launch_sheet_area(area: Rect) -> Rect {
+pub(crate) fn launch_sheet_area(area: Rect) -> Rect {
     let cols = LAUNCH_SHEET_MAX_COLS.min(area.width.saturating_sub(2 * LAUNCH_SHEET_MARGIN_COLS));
     let rows = area.height.saturating_sub(FOOTER_ROWS);
     Rect::new(area.x + (area.width - cols) / 2, area.y, cols, rows)

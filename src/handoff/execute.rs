@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     domain::{NextStep, WorkItemId, WorkItemKind, facts::PullRequestRef},
-    jobs::JobRecord,
+    jobs::{JobOutcome, JobOutcomeKind, JobRecord},
     ports::{JobStore, Launcher, Workspace, WorktreeAdd, WorktreeStart},
 };
 use jiff::Timestamp;
@@ -76,6 +76,40 @@ pub fn execute(
 ) -> LaunchReport {
     let mut done = Vec::new();
     let outcome = run(plan, workspace, launcher, jobs, now, &mut done);
+    if let LaunchOutcome::Failed { step, error } = &outcome
+        && matches!(
+            step,
+            LaunchStep::Clone
+                | LaunchStep::Fetch
+                | LaunchStep::AddWorktree
+                | LaunchStep::OpenWindow
+                | LaunchStep::CopyCommand
+        )
+    {
+        let failed_job = JobRecord {
+            subject: plan.subject(),
+            next_step: plan.next_step,
+            target: plan.target.repo.clone(),
+            main_clone: plan.main_clone.path.clone(),
+            worktree: plan.worktree.clone(),
+            branch: plan.branch.name.clone(),
+            session: plan.session.clone(),
+            launched_at: now,
+            permission_mode: plan.permission_mode,
+            outcome: Some(JobOutcome {
+                kind: JobOutcomeKind::Failed,
+                recorded_at: now,
+                detail: Some(format!("could not {step}: {error}")),
+            }),
+        };
+        if let Err(record_err) = jobs.record(&failed_job) {
+            tracing::warn!(
+                session = %plan.session,
+                error = %record_err,
+                "could not record failed Job launch"
+            );
+        }
+    }
     LaunchReport { done, outcome }
 }
 

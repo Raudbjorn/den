@@ -7,7 +7,7 @@ mod format;
 mod header;
 mod jobs;
 mod landing;
-mod launch;
+pub(super) mod launch;
 mod list;
 pub(crate) mod points;
 mod scope;

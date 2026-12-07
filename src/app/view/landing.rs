@@ -133,7 +133,7 @@ fn member_line(
         let own = decisions.get(&PullRequestKey::of(&member.pr.repo, member.pr.number));
         parts.push(own_next_step(own.copied()));
     }
-    let job = live::most_telling(state.job_checks, &id).map(|c| jobs::marker(&c.state));
+    let job = live::most_telling(state.job_checks, &id).and_then(jobs::marker);
     if let Some(marker) = job {
         parts.push(job_words(marker).to_owned());
     }

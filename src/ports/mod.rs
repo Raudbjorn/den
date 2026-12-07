@@ -381,7 +381,12 @@ pub trait TerminalControl: Send + Sync {
     fn list_windows(&self) -> Result<Vec<KittyWindow>, LaunchError>;
     fn focus_window(&self, win_id: &str) -> Result<(), LaunchError>;
     fn get_window_text(&self, win_id: &str) -> Result<String, LaunchError>;
-    fn send_text(&self, win_id: &str, text: &str) -> Result<(), LaunchError>;
+    fn send_text(
+        &self,
+        win_id: &str,
+        expected_session: &str,
+        text: &str,
+    ) -> Result<(), LaunchError>;
     fn close_window(&self, win_id: &str) -> Result<(), LaunchError>;
 }
 

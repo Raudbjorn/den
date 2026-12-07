@@ -18,10 +18,10 @@ use den::{
     },
     jobs::{FileJobStore, JobRecord, JobSubject},
     launcher::{
-        KittyControl, KittyControlUnavailable, LaunchEnvironment, clipboard_invocation,
-        ensure_window_exists_in, find_job_window, find_job_window_for_steer,
-        find_self_window_for_pid, kitty_unavailable_notice_with, parse_ls_entries, parse_ls_json,
-        window_mode,
+        KittyControl, KittyControlUnavailable, KittyLauncher, LaunchEnvironment,
+        clipboard_invocation, ensure_window_exists_in, find_job_window, find_job_window_for_steer,
+        find_self_window_for_pid, kitty_open_invocation, kitty_unavailable_notice_with,
+        parse_ls_entries, parse_ls_json, window_mode,
     },
     ports::{
         JobStore, KittyWindow, LaunchError, Launcher, TerminalControl, Workspace, WorktreeAdd,
@@ -218,6 +218,7 @@ fn the_ground_rules_reach_claude_as_one_argument_in_both_shapes() {
 fn environment(in_kitty: bool, wayland: bool, x11: bool) -> LaunchEnvironment {
     LaunchEnvironment {
         in_kitty,
+        kitty_listen_on: None,
         wayland,
         x11,
         path: Vec::new(),
@@ -1472,17 +1473,23 @@ esac
     ctrl.focus_window("20")?;
     let text = ctrl.get_window_text("20")?;
     assert_eq!(text, "screen line 1\nscreen line 2\n");
-    ctrl.send_text("20", "continue please")?;
+    ctrl.send_text("20", "app-pr7", "continue please")?;
     ctrl.close_window("20")?;
 
     // Stale/missing window ids and den's own window fail closed without issuing
     // focus-window, send-text, or close-window RPCs.
     assert!(ctrl.focus_window("999").is_err());
-    assert!(ctrl.send_text("999", "must-not-send").is_err());
+    assert!(ctrl.send_text("999", "app-pr7", "must-not-send").is_err());
     assert!(ctrl.close_window("999").is_err());
-    assert!(ctrl.send_text("10", "must-not-hit-self").is_err());
+    assert!(
+        ctrl.send_text("10", "app-pr7", "must-not-hit-self")
+            .is_err()
+    );
     assert!(ctrl.close_window("10").is_err());
-    assert!(ctrl.send_text("20 or state:focused", "injection").is_err());
+    assert!(
+        ctrl.send_text("20 or state:focused", "app-pr7", "injection")
+            .is_err()
+    );
 
     let log = std::fs::read_to_string(&log_file)?;
     assert!(
@@ -1733,12 +1740,18 @@ esac
     .map(|c| c.with_submit_delay(Duration::ZERO))
     .ok_or("expected KittyControl")?;
 
-    assert!(ctrl.send_text("10", "never-hit-den-home").is_err());
+    assert!(
+        ctrl.send_text("10", "app-pr7", "never-hit-den-home")
+            .is_err()
+    );
     assert!(ctrl.close_window("10").is_err());
-    assert!(ctrl.send_text("20", "never-hit-unverified-env-id").is_err());
+    assert!(
+        ctrl.send_text("20", "app-pr7", "never-hit-unverified-env-id")
+            .is_err()
+    );
     assert!(ctrl.close_window("20").is_err());
     assert!(
-        ctrl.send_text("30", "must-refuse-without-pid-proof")
+        ctrl.send_text("30", "app-pr7", "must-refuse-without-pid-proof")
             .is_err()
     );
     assert!(ctrl.close_window("30").is_err());
@@ -1760,10 +1773,10 @@ esac
           {"id":20,"pid":2222,"cwd":"/tmp/wt-7","title":"job","is_focused":false,"is_self":false,"user_vars":{},"foreground_processes":[]}
         ]}]}]"#,
     )?;
-    let err_send = ctrl.send_text("10", "must-refuse");
+    let err_send = ctrl.send_text("10", "app-pr7", "must-refuse");
     assert!(err_send.is_err(), "expected fail-closed refusal");
     assert!(ctrl.close_window("10").is_err());
-    assert!(ctrl.send_text("20", "must-refuse").is_err());
+    assert!(ctrl.send_text("20", "app-pr7", "must-refuse").is_err());
     assert!(ctrl.close_window("20").is_err());
 
     let log_case2 = std::fs::read_to_string(&log_file)?;
@@ -1783,9 +1796,9 @@ esac
           {"id":30,"pid":3333,"cwd":"/tmp/wt-7","title":"job","is_focused":false,"is_self":false,"user_vars":{},"foreground_processes":[{"pid":3334,"cmdline":["claude","-n","app-pr7"]}]}
         ]}]}]"#,
     )?;
-    assert!(ctrl.send_text("10", "never-hit-self").is_err());
+    assert!(ctrl.send_text("10", "app-pr7", "never-hit-self").is_err());
     assert!(ctrl.close_window("10").is_err());
-    ctrl.send_text("30", "safe-target")?;
+    ctrl.send_text("30", "app-pr7", "safe-target")?;
     let log_case3 = std::fs::read_to_string(&log_file)?;
     assert!(!log_case3.contains("id:10"), "{log_case3}");
     assert!(log_case3.contains("send-text --match id:30"), "{log_case3}");
@@ -1857,7 +1870,7 @@ esac
 
     // 1. Target window closes during delay after paste succeeded.
     std::fs::write(&mode_file, "close-during-delay")?;
-    let Err(err) = ctrl.send_text("20", "check ci") else {
+    let Err(err) = ctrl.send_text("20", "app-pr7", "check ci") else {
         return Err("expected partial paste error when window closed during delay".into());
     };
     assert!(
@@ -1875,7 +1888,7 @@ esac
     std::fs::write(&log_file, "")?;
     std::fs::write(&ls_count, "0")?;
     std::fs::write(&mode_file, "exit-to-shell-during-delay")?;
-    let Err(err) = ctrl.send_text("20", "check ci") else {
+    let Err(err) = ctrl.send_text("20", "app-pr7", "check ci") else {
         return Err("expected partial paste error when job exited to shell during delay".into());
     };
     assert!(
@@ -1897,7 +1910,7 @@ esac
     // 3. Submit RPC fails after paste succeeded -> report submit result as unknown.
     std::fs::write(&ls_count, "0")?;
     std::fs::write(&mode_file, "fail-submit")?;
-    let Err(err) = ctrl.send_text("20", "check ci") else {
+    let Err(err) = ctrl.send_text("20", "app-pr7", "check ci") else {
         return Err("expected uncertain submit error when submit RPC failed".into());
     };
     assert!(
@@ -2050,7 +2063,7 @@ fn real_kitty_send_text_wire_payload_contains_no_stray_enable_word()
     .map(|c| c.with_submit_delay(Duration::ZERO))
     .ok_or("expected KittyControl with real kitty on PATH")?;
 
-    ctrl.send_text("20", "continue please")?;
+    ctrl.send_text("20", "app-pr7", "continue please")?;
     let frames = server.join().map_err(|_| "mock kitty socket panicked")?;
     let send_frames: Vec<&String> = frames
         .iter()
@@ -2070,6 +2083,202 @@ fn real_kitty_send_text_wire_payload_contains_no_stray_enable_word()
         send_frames[1].contains("\"data\":\"base64:DQ==\""),
         "unexpected submit wire frame: {}",
         send_frames[1]
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn kitty_control_refuses_pre_paste_when_window_already_dropped_to_shell()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir()?;
+    let log_file = temp.path().join("kitty.log");
+    let ls_file = temp.path().join("ls.json");
+    let script = format!(
+        r#"#!/bin/sh
+cmd="$4"
+printf '%s\n' "$*" >> "{log}"
+case "$cmd" in
+  ls) cat "{ls}" ;;
+  send-text) cat >/dev/null ;;
+  *) exit 1 ;;
+esac
+"#,
+        log = log_file.display(),
+        ls = ls_file.display(),
+    );
+    let fake_kitty = temp.path().join("kitty");
+    std::fs::write(&fake_kitty, script)?;
+    std::fs::set_permissions(&fake_kitty, std::fs::Permissions::from_mode(0o755))?;
+
+    let path_val = temp.path().as_os_str().to_os_string();
+    let ctrl = KittyControl::from_lookup(
+        |name| match name {
+            "KITTY_LISTEN_ON" => Some("unix:/tmp/fake.sock".into()),
+            "KITTY_WINDOW_ID" => Some("10".into()),
+            "PATH" => Some(path_val.clone()),
+            _ => None,
+        },
+        4242,
+    )
+    .map(|c| c.with_submit_delay(Duration::ZERO))
+    .ok_or("expected KittyControl")?;
+
+    // 1. Window 20 has already dropped to `bash` before send_text_bracketed runs.
+    std::fs::write(
+        &ls_file,
+        r#"[{"id":1,"tabs":[{"id":2,"windows":[
+          {"id":10,"pid":4242,"cwd":"/tmp/den","title":"den","is_focused":true,"is_self":true,"foreground_processes":[{"pid":4242,"cmdline":["den"]}]},
+          {"id":20,"pid":5000,"cwd":"/tmp/wt-7","title":"bash","is_focused":false,"is_self":false,"foreground_processes":[{"pid":5000,"cmdline":["bash"]}]}
+        ]}]}]"#,
+    )?;
+    let Err(err) = ctrl.send_text("20", "app-pr7", "do not paste into shell") else {
+        return Err("expected pre-delivery refusal when window already exited to bash".into());
+    };
+    assert!(
+        !err.detail.contains("text was delivered"),
+        "must be a pre-delivery error, not post-paste: {}",
+        err.detail
+    );
+    assert!(
+        err.detail
+            .contains("no longer running Claude session app-pr7"),
+        "unexpected error detail: {}",
+        err.detail
+    );
+    let log = std::fs::read_to_string(&log_file)?;
+    assert!(
+        !log.contains("send-text"),
+        "zero send-text RPCs may be sent after Claude exited to bash: {log}"
+    );
+
+    // 2. Window 20 is running a DIFFERENT Claude session -> also fails pre-delivery.
+    std::fs::write(&log_file, "")?;
+    std::fs::write(
+        &ls_file,
+        r#"[{"id":1,"tabs":[{"id":2,"windows":[
+          {"id":10,"pid":4242,"cwd":"/tmp/den","title":"den","is_focused":true,"is_self":true,"foreground_processes":[{"pid":4242,"cmdline":["den"]}]},
+          {"id":20,"pid":5000,"cwd":"/tmp/wt-7","title":"claude","is_focused":false,"is_self":false,"foreground_processes":[{"pid":5001,"cmdline":["claude","-n","other-session"]}]}
+        ]}]}]"#,
+    )?;
+    let Err(err) = ctrl.send_text("20", "app-pr7", "wrong session") else {
+        return Err("expected pre-delivery refusal when window runs a different session".into());
+    };
+    assert!(!err.detail.contains("text was delivered"), "{}", err.detail);
+    let log = std::fs::read_to_string(&log_file)?;
+    assert!(
+        !log.contains("send-text"),
+        "zero send-text RPCs may be sent for wrong session: {log}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn kitty_launcher_uses_remote_launch_when_listen_on_set_and_detach_when_unset()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir()?;
+    let log_file = temp.path().join("kitty-launch.log");
+    let script = format!(
+        "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\0' \"$arg\"; done >> \"{log}\"\nprintf '\\n' >> \"{log}\"\n",
+        log = log_file.display(),
+    );
+    let fake_kitty = temp.path().join("kitty");
+    std::fs::write(&fake_kitty, script)?;
+    std::fs::set_permissions(&fake_kitty, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut win = window();
+    win.removed_env = vec!["LINEAR_API_KEY".to_owned()];
+    win.ground_rules = "den ground rules".to_owned();
+
+    let path_val = temp.path().as_os_str().to_os_string();
+
+    // 1. KITTY_LISTEN_ON set -> uses `kitty @ --to <socket> launch --type=os-window --hold --cwd <dir> -- ...`.
+    let remote_env = LaunchEnvironment::from_env(|name| match name {
+        "KITTY_WINDOW_ID" => Some("10".into()),
+        "KITTY_LISTEN_ON" => Some("unix:/tmp/den-kitty.sock".into()),
+        "PATH" => Some(path_val.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        remote_env.kitty_listen_on.as_deref(),
+        Some("unix:/tmp/den-kitty.sock")
+    );
+    let remote_inv = kitty_open_invocation(&remote_env, &win);
+    let remote_args: Vec<String> = remote_inv
+        .args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        remote_args,
+        vec![
+            "@",
+            "--to",
+            "unix:/tmp/den-kitty.sock",
+            "launch",
+            "--type=os-window",
+            "--hold",
+            "--cwd",
+            "/home/me/dev/app/.claude/worktrees/feature-7",
+            "--",
+            "env",
+            "-u",
+            "LINEAR_API_KEY",
+            "claude",
+            "--append-system-prompt",
+            "den ground rules",
+            "-n",
+            "app-pr7-address-review",
+            "/gh-resolve https://github.com/octo/app/pull/7 — it's fine",
+        ]
+    );
+    KittyLauncher::new(remote_env).open_window(&win)?;
+    let raw_remote = std::fs::read(&log_file)?;
+    let logged_remote: Vec<String> = raw_remote
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty() && *s != b"\n")
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    assert_eq!(logged_remote, remote_args);
+
+    // 2. KITTY_LISTEN_ON unset -> preserves `kitty --detach --hold --directory <dir> ...`.
+    std::fs::write(&log_file, "")?;
+    let detach_env = LaunchEnvironment::from_env(|name| match name {
+        "KITTY_WINDOW_ID" => Some("10".into()),
+        "PATH" => Some(path_val.clone()),
+        _ => None,
+    });
+    assert_eq!(detach_env.kitty_listen_on, None);
+    KittyLauncher::new(detach_env).open_window(&win)?;
+    let raw_detach = std::fs::read(&log_file)?;
+    let logged_detach: Vec<String> = raw_detach
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty() && *s != b"\n")
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    assert_eq!(
+        logged_detach,
+        vec![
+            "--detach",
+            "--hold",
+            "--directory",
+            "/home/me/dev/app/.claude/worktrees/feature-7",
+            "env",
+            "-u",
+            "LINEAR_API_KEY",
+            "claude",
+            "--append-system-prompt",
+            "den ground rules",
+            "-n",
+            "app-pr7-address-review",
+            "/gh-resolve https://github.com/octo/app/pull/7 — it's fine",
+        ]
     );
     Ok(())
 }

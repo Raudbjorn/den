@@ -92,7 +92,7 @@ pub fn perform(effect: &Effect, ports: &Ports) -> Vec<Event> {
         Effect::FocusJobWindow { session, worktree } => {
             let (control, win_id) = match resolve_job_window(ports, session, worktree, true) {
                 Ok(found) => found,
-                Err(notice) => return vec![notice],
+                Err(message) => return vec![Event::Notice { message }],
             };
             match control.focus_window(&win_id.to_string()) {
                 Ok(()) => Vec::new(),
@@ -102,23 +102,40 @@ pub fn perform(effect: &Effect, ports: &Ports) -> Vec<Event> {
             }
         }
         Effect::SendJobText {
+            id,
             session,
             worktree,
             text,
         } => {
             let (control, win_id) = match resolve_job_window(ports, session, worktree, false) {
                 Ok(found) => found,
-                Err(notice) => return vec![notice],
+                Err(message) => {
+                    return vec![Event::SteeringFinished {
+                        id: *id,
+                        error: Some(message),
+                        pre_delivery: true,
+                    }];
+                }
             };
-            match control.send_text(&win_id.to_string(), text) {
-                Ok(()) => Vec::new(),
+            match control.send_text(&win_id.to_string(), session, text) {
+                Ok(()) => vec![Event::SteeringFinished {
+                    id: *id,
+                    error: None,
+                    pre_delivery: false,
+                }],
                 Err(error) => {
-                    let message = if error.detail.contains("text was delivered") {
+                    let delivered = error.detail.contains("text was delivered");
+                    let pre_delivery = !delivered && is_pre_delivery_send_error(&error.detail);
+                    let message = if delivered {
                         format!("Steering incomplete: {error}")
                     } else {
                         format!("Could not send text to Kitty window: {error}")
                     };
-                    vec![Event::Notice { message }]
+                    vec![Event::SteeringFinished {
+                        id: *id,
+                        error: Some(message),
+                        pre_delivery,
+                    }]
                 }
             }
         }
@@ -150,35 +167,39 @@ pub fn perform(effect: &Effect, ports: &Ports) -> Vec<Event> {
     }
 }
 
+fn is_pre_delivery_send_error(detail: &str) -> bool {
+    detail.contains("invalid kitty window id")
+        || detail.contains("could not verify kitty window")
+        || detail.contains("is no longer open")
+        || detail.contains("refusing to target")
+        || detail.contains("is no longer running Claude session")
+}
+
 fn resolve_job_window<'a>(
     ports: &'a Ports,
     session: &str,
     worktree: &std::path::Path,
     allow_cwd_fallback: bool,
-) -> Result<(&'a dyn super::TerminalControl, u64), Event> {
+) -> Result<(&'a dyn super::TerminalControl, u64), String> {
     let Some(control) = ports.terminal_control.as_deref() else {
-        return Err(Event::Notice {
-            message: crate::launcher::kitty_unavailable_notice_with(
-                &ports.launcher.window_mode(),
-                |name| std::env::var_os(name),
-            ),
-        });
+        return Err(crate::launcher::kitty_unavailable_notice_with(
+            &ports.launcher.window_mode(),
+            |name| std::env::var_os(name),
+        ));
     };
-    let windows = control.list_windows().map_err(|error| Event::Notice {
-        message: format!("Could not list Kitty windows: {error}"),
-    })?;
+    let windows = control
+        .list_windows()
+        .map_err(|error| format!("Could not list Kitty windows: {error}"))?;
     let win = if allow_cwd_fallback {
         crate::launcher::find_job_window(&windows, session, worktree)
     } else {
         crate::launcher::find_job_window_for_steer(&windows, session, worktree)
     };
     let Some(win) = win else {
-        return Err(Event::Notice {
-            message: format!(
-                "No open Kitty window found for Job {session} ({})",
-                worktree.display()
-            ),
-        });
+        return Err(format!(
+            "No open Kitty window found for Job {session} ({})",
+            worktree.display()
+        ));
     };
     Ok((control, win.id))
 }

@@ -139,6 +139,12 @@ impl App {
         {
             self.overlay = None;
         }
+        if let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut() {
+            let view = super::view::launch::build(sheet);
+            let (max_prompt, max_command) = crate::ui::launch::scroll_bounds(&view, size);
+            sheet.prompt_scroll = sheet.prompt_scroll.min(max_prompt);
+            sheet.command_scroll = sheet.command_scroll.min(max_command);
+        }
         Vec::new()
     }
 

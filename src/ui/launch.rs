@@ -68,8 +68,27 @@ pub fn draw(
     theme.draw(frame, templates::LAUNCH_SHEET, &ctx, area)
 }
 
+/// Returns `(max_prompt_scroll, max_command_scroll)` for `sheet` at terminal
+/// `size`, matching the viewport caps used by [`draw`] / [`lines`].
+pub fn scroll_bounds(sheet: &LaunchSheet, size: crate::layout::TerminalSize) -> (usize, usize) {
+    let area = super::frame::launch_sheet_area(Rect::new(0, 0, size.cols, size.rows));
+    let width = usize::from(area.width.saturating_sub(PADDING_COLS + LABEL_COLS)).max(1);
+    let rows = usize::from(area.height.saturating_sub(CHROME_ROWS));
+    let glyphs = glyphs::for_profile(raudbjorn_tui::profile::GlyphProfile::Unicode);
+    layout_sheet(sheet, width, rows, glyphs).1
+}
+
 /// The sheet's lines for a text width of `width` and at most `rows` rows.
 pub fn lines(sheet: &LaunchSheet, width: usize, rows: usize, glyphs: glyphs::Glyphs) -> Vec<Line> {
+    layout_sheet(sheet, width, rows, glyphs).0
+}
+
+fn layout_sheet(
+    sheet: &LaunchSheet,
+    width: usize,
+    rows: usize,
+    glyphs: glyphs::Glyphs,
+) -> (Vec<Line>, (usize, usize)) {
     let mut head = labelled("WORK ITEM", &sheet.reference, width, LineStyle::Strong);
     head.extend(
         labelled("", &sheet.title, width, LineStyle::Plain)
@@ -141,12 +160,12 @@ pub fn lines(sheet: &LaunchSheet, width: usize, rows: usize, glyphs: glyphs::Gly
     // Reserve rows for compact launch metadata before expanding the scrollable
     // prompt and command viewports beyond their floors, so TARGET/BASE/WORKTREE
     // stay visible at 80×24 while Enter can launch.
-    let prompt_want = prompt_wrapped
+    let prompt_total = prompt_wrapped
         .as_ref()
-        .map_or(0, |(_, (rows, _))| rows.len().min(PROMPT_MAX_ROWS));
-    let command_want = command_wrapped
-        .as_ref()
-        .map_or(0, |rows| rows.len().min(COMMAND_MAX_ROWS));
+        .map_or(0, |(_, (rows, _))| rows.len());
+    let command_total = command_wrapped.as_ref().map_or(0, Vec::len);
+    let prompt_want = prompt_total.min(PROMPT_MAX_ROWS);
+    let command_want = command_total.min(COMMAND_MAX_ROWS);
     let prompt_floor = prompt_want.min(PROMPT_MIN_ROWS);
     let command_floor = command_want.min(COMMAND_MIN_ROWS);
     let fields_reserve = compact_fields
@@ -179,6 +198,10 @@ pub fn lines(sheet: &LaunchSheet, width: usize, rows: usize, glyphs: glyphs::Gly
             take_with_more(&scrolled, command_cap, &mut left, width, glyphs)
         })
         .unwrap_or_default();
+    let max_scroll = (
+        prompt_total.saturating_sub(prompt_cap),
+        command_total.saturating_sub(command_cap),
+    );
     let fields = if full_fields.len() <= left {
         full_fields
     } else if inline_fields.len() <= left {
@@ -209,7 +232,7 @@ pub fn lines(sheet: &LaunchSheet, width: usize, rows: usize, glyphs: glyphs::Gly
         }
         out.extend(section);
     }
-    out
+    (out, max_scroll)
 }
 
 /// `text` on one row of `width` cells, cut with the profile's ellipsis when

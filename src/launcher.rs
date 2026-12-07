@@ -42,6 +42,9 @@ const XSEL: &str = "xsel";
 pub struct LaunchEnvironment {
     /// kitty sets `KITTY_WINDOW_ID` in the programs it runs.
     pub in_kitty: bool,
+    /// `KITTY_LISTEN_ON`, when set and non-blank, so launched windows join the
+    /// controlled Kitty instance instead of detaching into a separate one.
+    pub kitty_listen_on: Option<String>,
     /// `WAYLAND_DISPLAY` is set.
     pub wayland: bool,
     /// `DISPLAY` is set.
@@ -54,8 +57,13 @@ impl LaunchEnvironment {
     /// From environment variables (`std::env::var_os` in production).
     pub fn from_env(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
         let set = |name: &str| lookup(name).is_some_and(|v| !v.is_empty());
+        let kitty_listen_on = lookup("KITTY_LISTEN_ON")
+            .and_then(|v| v.into_string().ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Self {
             in_kitty: set("KITTY_WINDOW_ID"),
+            kitty_listen_on,
             wayland: set("WAYLAND_DISPLAY"),
             x11: set("DISPLAY"),
             path: lookup("PATH")
@@ -130,6 +138,23 @@ pub fn clipboard_invocation(
     })
 }
 
+/// The kitty invocation [`KittyLauncher::open_window`] executes: remote launch
+/// into the controlled Kitty instance when `KITTY_LISTEN_ON` is set, otherwise
+/// a detached OS window via [`command::kitty_invocation`].
+pub fn kitty_open_invocation(
+    environment: &LaunchEnvironment,
+    window: &WindowCommand,
+) -> Invocation {
+    let mut invocation = match environment.kitty_listen_on.as_deref() {
+        Some(socket) => command::kitty_remote_launch_invocation(socket, window),
+        None => command::kitty_invocation(window),
+    };
+    if let Some(kitty_program) = environment.find(KITTY_PROGRAM) {
+        invocation.program = kitty_program.into_os_string();
+    }
+    invocation
+}
+
 /// The kitty-or-clipboard adapter.
 #[derive(Debug, Clone)]
 pub struct KittyLauncher {
@@ -155,7 +180,7 @@ impl Launcher for KittyLauncher {
     }
 
     fn open_window(&self, window: &WindowCommand) -> Result<(), LaunchError> {
-        let invocation = command::kitty_invocation(window);
+        let invocation = kitty_open_invocation(&self.environment, window);
         let error = |detail: String| LaunchError {
             operation: format!("open a kitty window in {}", window.directory.display()),
             detail,
@@ -403,7 +428,7 @@ fn cmdline_claude_session(argv: &[String]) -> Option<&str> {
     None
 }
 
-fn window_matches_session(window: &KittyWindow, session: &str) -> bool {
+pub fn window_matches_session(window: &KittyWindow, session: &str) -> bool {
     !session.is_empty()
         && window
             .foreground_cmdlines
@@ -713,20 +738,31 @@ impl KittyControl {
         self.send_submit_cr(win_num, &operation)
     }
 
-    /// Sends `text` via bracketed paste, waits `submit_delay`, re-verifies the
-    /// target window still exists with the same foreground identity, then
-    /// submits `\r`. Reports distinctly when pre-submit verification fails
-    /// (definitely not submitted) vs when the submit RPC itself fails (submit
-    /// result is unknown) so callers never blindly double-paste.
+    /// Sends `text` via bracketed paste after verifying the window still runs
+    /// `expected_session`, waits `submit_delay`, re-verifies the target window
+    /// still runs `expected_session` with the same foreground identity, then
+    /// submits `\r`. Reports distinctly when pre-paste verification fails
+    /// (nothing pasted), when pre-submit verification fails (definitely not
+    /// submitted), vs when the submit RPC itself fails (submit result is
+    /// unknown) so callers never blindly double-paste.
     pub fn send_text_bracketed(
         &self,
         win_id: &str,
+        expected_session: &str,
         text: &str,
         submit_delay: Duration,
     ) -> Result<(), LaunchError> {
         let operation = format!("send text to kitty window {win_id}");
         let before = self.ensure_window_exists_entry(win_id, &operation, true)?;
         let win_num = before.window.id;
+        if !window_matches_session(&before.window, expected_session) {
+            return Err(LaunchError {
+                operation,
+                detail: format!(
+                    "kitty window {win_num} is no longer running Claude session {expected_session}"
+                ),
+            });
+        }
         let matcher = format!("id:{win_num}");
         // Kitty's `--bracketed-paste` takes choices `disable|auto|enable`
         // (bare flag exits 1); `=` binds the value so it cannot be mistaken
@@ -759,7 +795,9 @@ impl KittyControl {
                 });
             }
         };
-        if !foreground_identity_preserved(&before.window, &after.window) {
+        if !window_matches_session(&after.window, expected_session)
+            || !foreground_identity_preserved(&before.window, &after.window)
+        {
             return Err(LaunchError {
                 operation,
                 detail: format!(
@@ -812,8 +850,13 @@ impl TerminalControl for KittyControl {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    fn send_text(&self, win_id: &str, text: &str) -> Result<(), LaunchError> {
-        self.send_text_bracketed(win_id, text, self.submit_delay)
+    fn send_text(
+        &self,
+        win_id: &str,
+        expected_session: &str,
+        text: &str,
+    ) -> Result<(), LaunchError> {
+        self.send_text_bracketed(win_id, expected_session, text, self.submit_delay)
     }
 
     fn close_window(&self, win_id: &str) -> Result<(), LaunchError> {

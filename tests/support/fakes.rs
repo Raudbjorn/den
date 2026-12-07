@@ -1028,9 +1028,30 @@ impl TerminalControl for FakeTerminalControl {
             .unwrap_or_default())
     }
 
-    fn send_text(&self, win_id: &str, text: &str) -> Result<(), LaunchError> {
+    fn send_text(
+        &self,
+        win_id: &str,
+        expected_session: &str,
+        text: &str,
+    ) -> Result<(), LaunchError> {
         let operation = format!("send text to kitty window {win_id}");
-        self.ensure_open(win_id, &operation)?;
+        let windows = self.list_windows().map_err(|e| LaunchError {
+            operation: operation.to_owned(),
+            detail: e.detail,
+        })?;
+        let win_num = den::launcher::ensure_window_exists_in(&windows, win_id, &operation)?;
+        let matches_session = windows
+            .iter()
+            .find(|w| w.id == win_num)
+            .is_some_and(|w| den::launcher::window_matches_session(w, expected_session));
+        if !matches_session {
+            return Err(LaunchError {
+                operation,
+                detail: format!(
+                    "kitty window {win_num} is no longer running Claude session {expected_session}"
+                ),
+            });
+        }
         self.sent_text
             .lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -21,6 +21,12 @@ pub struct SurveyId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LaunchId(pub u64);
 
+/// Identifies one steering submission on a Live Job sheet, so late results
+/// never restore a stale draft over a newer submission or get cleared by
+/// unrelated notices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SteeringId(pub u64);
+
 /// A key, already translated from the terminal's encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
@@ -129,6 +135,15 @@ pub enum Event {
     /// when no matching window exists or `KITTY_LISTEN_ON` is unset).
     Notice {
         message: String,
+    },
+    /// A Live Job steering submission (`Effect::SendJobText`) finished.
+    SteeringFinished {
+        id: SteeringId,
+        /// `None` on success; `Some(message)` when steering failed or was incomplete.
+        error: Option<String>,
+        /// `true` only when failure happened strictly before pasting into Kitty,
+        /// so the unsent draft may be restored without risking a double-paste.
+        pre_delivery: bool,
     },
     /// Recording a Job outcome failed on the Store lane; App clears its
     /// in-memory deduplication entry so a later check can retry.

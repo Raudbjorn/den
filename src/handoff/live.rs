@@ -92,6 +92,11 @@ pub struct JobCheck {
 impl JobCheck {
     pub fn is_live(&self) -> bool {
         self.state == WorktreeState::Present
+            && !self
+                .job
+                .outcome
+                .as_ref()
+                .is_some_and(|o| o.kind.is_terminal())
     }
 }
 
@@ -295,7 +300,12 @@ pub fn most_telling<'a>(checks: &'a [JobCheck], item: &WorkItemId) -> Option<&'a
     let mine = || checks.iter().filter(|c| c.job.subject.covers(item));
     mine()
         .find(|c| c.is_live())
-        .or_else(|| mine().find(|c| matches!(c.state, WorktreeState::Unknown(_))))
+        .or_else(|| {
+            mine().find(|c| {
+                matches!(c.state, WorktreeState::Unknown(_))
+                    && !c.job.outcome.as_ref().is_some_and(|o| o.kind.is_terminal())
+            })
+        })
         .or_else(|| mine().next())
 }
 
@@ -454,45 +464,45 @@ pub fn infer_outcomes(
                 {
                     None
                 } else {
+                    let observed_state = observed_pr_state(observation, repo, *number);
                     let is_open = observation
                         .pull_requests
                         .iter()
                         .any(|pr| pr.repo.same(repo) && pr.number == *number);
-                    if is_open {
-                        Some(JobOutcome {
+                    match observed_state {
+                        // Merged is irreversible: an explicit Merged observation from
+                        // later in the same survey beats an earlier open-PR listing.
+                        Some(ObservedPrState::Merged) => Some(JobOutcome {
+                            kind: JobOutcomeKind::Merged,
+                            recorded_at: now,
+                            detail: Some(
+                                "pull request observed merged and worktree is gone".to_owned(),
+                            ),
+                        }),
+                        _ if is_open => Some(JobOutcome {
                             kind: JobOutcomeKind::Abandoned,
                             recorded_at: now,
                             detail: Some(
                                 "worktree is gone while pull request is still open".to_owned(),
                             ),
-                        })
-                    } else {
-                        match observed_pr_state(observation, repo, *number) {
-                            Some(ObservedPrState::Merged) => Some(JobOutcome {
-                                kind: JobOutcomeKind::Merged,
-                                recorded_at: now,
-                                detail: Some(
-                                    "pull request observed merged and worktree is gone".to_owned(),
-                                ),
-                            }),
-                            Some(ObservedPrState::Open) => Some(JobOutcome {
-                                kind: JobOutcomeKind::Abandoned,
-                                recorded_at: now,
-                                detail: Some(
-                                    "worktree is gone while pull request is still open".to_owned(),
-                                ),
-                            }),
-                            Some(ObservedPrState::Closed) => Some(JobOutcome {
-                                kind: JobOutcomeKind::Closed,
-                                recorded_at: now,
-                                detail: Some(
-                                    "pull request observed closed and worktree is gone".to_owned(),
-                                ),
-                            }),
-                            // Absence from the open-PR list does not distinguish merged from
-                            // closed; wait for an explicit state observation (ADR-0013).
-                            None => None,
-                        }
+                        }),
+                        Some(ObservedPrState::Open) => Some(JobOutcome {
+                            kind: JobOutcomeKind::Abandoned,
+                            recorded_at: now,
+                            detail: Some(
+                                "worktree is gone while pull request is still open".to_owned(),
+                            ),
+                        }),
+                        Some(ObservedPrState::Closed) => Some(JobOutcome {
+                            kind: JobOutcomeKind::Closed,
+                            recorded_at: now,
+                            detail: Some(
+                                "pull request observed closed and worktree is gone".to_owned(),
+                            ),
+                        }),
+                        // Absence from the open-PR list does not distinguish merged from
+                        // closed; wait for an explicit state observation (ADR-0013).
+                        None => None,
                     }
                 }
             }
@@ -511,15 +521,11 @@ pub fn infer_outcomes(
                 if !coverage_complete || group.members.is_empty() {
                     None
                 } else {
-                    let all_merged = group.members.iter().all(|m| {
-                        !observation
-                            .pull_requests
-                            .iter()
-                            .any(|pr| pr.repo.same(&m.pr.repo) && pr.number == m.pr.number)
-                            && observed_pr_state(observation, &m.pr.repo, m.pr.number)
-                                == Some(ObservedPrState::Merged)
-                    });
-                    if all_merged {
+                    let member_merged = |m: &crate::jobs::LandedMember| {
+                        observed_pr_state(observation, &m.pr.repo, m.pr.number)
+                            == Some(ObservedPrState::Merged)
+                    };
+                    if group.members.iter().all(member_merged) {
                         Some(JobOutcome {
                             kind: JobOutcomeKind::Merged,
                             recorded_at: now,
@@ -530,6 +536,9 @@ pub fn infer_outcomes(
                         })
                     } else {
                         let any_not_merged = group.members.iter().any(|m| {
+                            if member_merged(m) {
+                                return false;
+                            }
                             observation
                                 .pull_requests
                                 .iter()
@@ -676,16 +685,26 @@ pub fn plan_reopen(
             main_clone: job.main_clone.clone(),
         });
     }
-    match &check.state {
-        WorktreeState::Present => {}
-        WorktreeState::Missing => reasons.push(RefusalReason::JobNotLive {
+    if !check.is_live() {
+        let why = match (&check.state, &job.outcome) {
+            (WorktreeState::Missing, _) => "its folder is gone".to_owned(),
+            (WorktreeState::Unknown(why), _) => why.clone(),
+            (WorktreeState::Present, Some(outcome)) => {
+                let state = match outcome.kind {
+                    JobOutcomeKind::Failed => "launch failed",
+                    JobOutcomeKind::Merged => "merged",
+                    JobOutcomeKind::Closed => "closed",
+                    JobOutcomeKind::Abandoned => "abandoned",
+                    JobOutcomeKind::NeedsHuman => "needs human",
+                };
+                format!("the Job already ended ({state})")
+            }
+            (WorktreeState::Present, None) => "the Job is not live".to_owned(),
+        };
+        reasons.push(RefusalReason::JobNotLive {
             worktree: job.worktree.clone(),
-            why: "its folder is gone".to_owned(),
-        }),
-        WorktreeState::Unknown(why) => reasons.push(RefusalReason::JobNotLive {
-            worktree: job.worktree.clone(),
-            why: why.clone(),
-        }),
+            why,
+        });
     }
     if !session_usable(&job.session) {
         reasons.push(RefusalReason::SessionNameUnusable {

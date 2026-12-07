@@ -5,6 +5,7 @@ use crate::{
     app::view_model::{JobActivity, JobActivityLine, JobDetail, JobMarker},
     domain::WorkItemId,
     handoff::{JobCheck, SessionActivity, WorktreeState, live},
+    jobs::JobOutcomeKind,
 };
 
 /// A Live Job's session activity, as the list draws it (#80).
@@ -36,11 +37,19 @@ fn activity_line(check: &JobCheck) -> Option<JobActivityLine> {
     })
 }
 
-pub fn marker(state: &WorktreeState) -> JobMarker {
-    match state {
-        WorktreeState::Present => JobMarker::Live,
-        WorktreeState::Missing => JobMarker::Missing,
-        WorktreeState::Unknown(_) => JobMarker::Unknown,
+pub fn marker(check: &JobCheck) -> Option<JobMarker> {
+    if check.is_live() {
+        return Some(JobMarker::Live);
+    }
+    let terminal = check
+        .job
+        .outcome
+        .as_ref()
+        .is_some_and(|o| o.kind.is_terminal());
+    match &check.state {
+        WorktreeState::Missing => Some(JobMarker::Missing),
+        WorktreeState::Unknown(_) if !terminal => Some(JobMarker::Unknown),
+        WorktreeState::Present | WorktreeState::Unknown(_) => None,
     }
 }
 
@@ -48,15 +57,30 @@ pub fn marker(state: &WorktreeState) -> JobMarker {
 pub fn detail(checks: &[JobCheck], item: &WorkItemId) -> Option<JobDetail> {
     let check = live::most_telling(checks, item)?;
     let job = &check.job;
-    let summary = match &check.state {
-        WorktreeState::Present => {
+    let marker = marker(check)?;
+    let summary = match marker {
+        JobMarker::Live => {
             "Live Job: its worktree exists and git has it registered; c asks open existing or start fresh"
                 .to_owned()
         }
-        WorktreeState::Missing => "The Job's worktree is gone; c launches anew".to_owned(),
-        WorktreeState::Unknown(why) => format!(
-            "The Job's worktree is unknown: {why}. den doesn't treat it as gone and deletes nothing"
-        ),
+        JobMarker::Missing => {
+            if job
+                .outcome
+                .as_ref()
+                .is_some_and(|o| o.kind == JobOutcomeKind::Failed)
+            {
+                "The previous launch failed; c launches anew".to_owned()
+            } else {
+                "The Job's worktree is gone; c launches anew".to_owned()
+            }
+        }
+        JobMarker::Unknown => match &check.state {
+            WorktreeState::Unknown(why) => format!(
+                "The Job's worktree is unknown: {why}. den doesn't treat it as gone and deletes nothing"
+            ),
+            _ => "The Job's worktree is unknown. den doesn't treat it as gone and deletes nothing"
+                .to_owned(),
+        },
     };
     // A Land Job covering a member names its Landing Group (#40).
     let land_job = job
@@ -64,7 +88,7 @@ pub fn detail(checks: &[JobCheck], item: &WorkItemId) -> Option<JobDetail> {
         .landing_group()
         .map(|group| format!("Land Job of {}: {}", group.identifier, group.members_text()));
     Some(JobDetail {
-        marker: marker(&check.state),
+        marker,
         summary,
         activity: activity_line(check),
         lines: land_job

@@ -18,7 +18,7 @@ use den::{
         BranchStart, LaunchPlan, SessionStart, SettingSources, WindowCommand,
         prompts::{self, Prompts},
     },
-    jobs::JobStoreError,
+    jobs::{JobOutcomeKind, JobStoreError},
     ports::{WorktreeAdd, WorktreeStart},
 };
 use std::{collections::BTreeMap, path::PathBuf};
@@ -577,7 +577,25 @@ fn a_failing_step_stops_the_launch_and_reports_what_was_done_without_deleting_it
     ] {
         assert!(text.contains(expected), "missing {expected:?} in\n{text}");
     }
-    assert!(harness.jobs.records().is_empty(), "no Job is recorded");
+    let records = harness.jobs.records();
+    assert_eq!(
+        records.len(),
+        1,
+        "failed fresh launch records a Failed outcome"
+    );
+    assert_eq!(
+        records[0].outcome.as_ref().map(|o| o.kind),
+        Some(JobOutcomeKind::Failed)
+    );
+    assert!(
+        records[0]
+            .outcome
+            .as_ref()
+            .and_then(|o| o.detail.as_deref())
+            .is_some_and(|d| d.contains("open the kitty window")),
+        "{:?}",
+        records[0].outcome
+    );
     // The worktree stays: only the two changing calls, no removal.
     assert_eq!(harness.workspace.calls().len(), 2);
 }
@@ -1040,13 +1058,11 @@ fn editing_the_prompt_survives_ask_again_and_shift_r_resets_to_default() {
     let edited = prompt_field.text.clone();
     assert!(edited.ends_with(" keep this note"), "{edited}");
 
-    // PageDown / PageUp adjust launch-sheet scroll offsets when not editing.
+    // A single-line prompt has no overflow, so PageDown stays clamped at 0.
     press(&mut harness, Key::PageDown);
-    assert_eq!(sheet(&harness).prompt_scroll, 1);
-    assert_eq!(sheet(&harness).command_scroll, 1);
+    assert_eq!(sheet(&harness).prompt_scroll, 0);
     press(&mut harness, Key::PageUp);
     assert_eq!(sheet(&harness).prompt_scroll, 0);
-    assert_eq!(sheet(&harness).command_scroll, 0);
 
     // Land the in-flight survey so the PR's Next Step is now Fix CI.
     for effect in &survey {
@@ -1307,4 +1323,56 @@ fn palette_toggle_upstream_requires_sidebar_focus_and_never_mutates_from_list() 
         harness.view.sidebar.rows[fork_row_idx].upstream.as_deref(),
         Some(upstream)
     );
+}
+
+#[test]
+fn launch_sheet_scroll_clamps_at_bottom_so_single_page_up_moves_back() {
+    let long_prompt = (1..=16)
+        .map(|i| format!("review instruction line {i:02} for {{url}}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut body = String::from("address_review = '''\n");
+    body.push_str(&long_prompt);
+    body.push_str("{review_notes}\n'''\n");
+    let prompts = prompts::parse(std::path::Path::new("prompts.toml"), &body);
+    let mut harness = Harness::new(Ok(launch_config(&[])));
+    harness.app = den::app::App::new(Ok(launch_config(&[]))).with_launch_settings(prompts, None);
+    harness.answer(Ok(observation().build()));
+    harness.start();
+    with_upstream_clone(&harness);
+
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::Ready);
+
+    let (max_prompt, max_command) =
+        den::ui::launch::scroll_bounds(sheet(&harness), den::layout::TerminalSize::DESIGN);
+    assert!(
+        max_prompt >= 4,
+        "16-line prompt should overflow 12-row viewport: max_prompt={max_prompt}"
+    );
+    assert!(
+        max_command >= 1,
+        "long command with ground rules and 16-line prompt should overflow 8-row viewport: max_command={max_command}"
+    );
+
+    // Press PageDown 5 times past the bottom of both sections.
+    let presses = max_prompt.max(max_command) + 5;
+    for _ in 0..presses {
+        press(&mut harness, Key::PageDown);
+    }
+    assert_eq!(
+        sheet(&harness).prompt_scroll,
+        max_prompt,
+        "prompt_scroll must clamp at bottom without accumulating dead offset"
+    );
+    assert_eq!(
+        sheet(&harness).command_scroll,
+        max_command,
+        "command_scroll must clamp at bottom without accumulating dead offset"
+    );
+
+    // A single PageUp must immediately move both viewports back up by 1.
+    press(&mut harness, Key::PageUp);
+    assert_eq!(sheet(&harness).prompt_scroll, max_prompt - 1);
+    assert_eq!(sheet(&harness).command_scroll, max_command - 1);
 }

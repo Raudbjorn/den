@@ -16,7 +16,7 @@ mod view;
 pub mod view_model;
 
 pub use effect::{Effect, LogLevel, LogRecord};
-pub use event::{Event, Key, LaunchId, SurveyId};
+pub use event::{Event, Key, LaunchId, SteeringId, SurveyId};
 pub use scope::Focus;
 pub use view_model::ViewModel;
 
@@ -31,10 +31,10 @@ use crate::{
         facts::{MemberStateAttempt, PullRequestRef},
     },
     handoff::{
-        JobCheck, JobsCheck, LaunchOutcome, LaunchReport, WorktreeState,
+        JobCheck, JobsCheck, WorktreeState,
         prompts::{Prompts, PromptsError},
     },
-    jobs::{JobKey, JobOutcome, JobOutcomeKind, JobSubject},
+    jobs::{JobKey, JobOutcomeKind},
     layout::{Layout, TerminalSize},
     ordering,
     ports::{
@@ -65,16 +65,6 @@ struct HeldAnswer {
     id: SurveyId,
     outcome: Result<Box<Observation>, SurveyFailure>,
     now: Timestamp,
-}
-
-/// Identity of an in-flight fresh launch so a failure can be routed through
-/// `Effect::RecordJobOutcome` even if the sheet was closed. Reopens of an
-/// existing Live Job are intentionally excluded: a failed reopen must never
-/// mark the existing Job terminally `Failed`.
-struct InFlightLaunch {
-    subject: JobSubject,
-    worktree: PathBuf,
-    session: String,
 }
 
 pub struct App {
@@ -118,6 +108,7 @@ pub struct App {
     /// read by each launch sheet's workflow availability check (#41).
     claude_dir: Option<PathBuf>,
     next_launch: u64,
+    next_steering: u64,
     /// The recorded Jobs' worktree states (#14), newest first; refreshed at
     /// start, on `r`, after a launch, and per Work Item by a sheet's inspection.
     job_checks: Vec<JobCheck>,
@@ -170,8 +161,6 @@ pub struct App {
     /// Outcomes already sent to the Store lane, avoiding duplicates while a
     /// concurrent Remote-lane `CheckJobs` still reads the earlier file.
     recorded_outcomes: BTreeMap<JobKey, JobOutcomeKind>,
-    /// Launches and reopens currently running on the Remote lane.
-    in_flight_launches: BTreeMap<LaunchId, InFlightLaunch>,
 }
 
 impl App {
@@ -203,6 +192,7 @@ impl App {
             default_clone_root: None,
             claude_dir: None,
             next_launch: 0,
+            next_steering: 0,
             job_checks: Vec::new(),
             upstreams: UpstreamTargets::default(),
             policies,
@@ -220,7 +210,6 @@ impl App {
             recheck_jobs_after_survey: false,
             pending_outcome_checks: BTreeMap::new(),
             recorded_outcomes: BTreeMap::new(),
-            in_flight_launches: BTreeMap::new(),
         }
     }
 
@@ -308,7 +297,7 @@ impl App {
                 }
                 self.launch_inspected(id, view)
             }
-            Event::LaunchFinished { id, report } => self.handle_launch_finished(id, report),
+            Event::LaunchFinished { id, report } => self.launch_finished(id, report),
             Event::LinearIssueRead { id, read } => self.linear_issue_read(id, *read),
             Event::LinearWriteFinished { id, write, outcome } => {
                 self.linear_write_finished(id, write, *outcome)
@@ -322,10 +311,14 @@ impl App {
             Event::UpstreamsStored { outcome } => self.upstreams_stored(outcome),
             Event::Copied { item, outcome } => self.copy_finished(item, outcome),
             Event::Notice { message } => self.notice_received(message),
+            Event::SteeringFinished {
+                id,
+                error,
+                pre_delivery,
+            } => self.steering_finished(id, error, pre_delivery),
         };
         effects.extend(self.finish_land_check());
         effects.extend(self.finish_job_outcome_check());
-        self.track_in_flight_launches(&effects);
         (self.view(), effects)
     }
 
@@ -407,7 +400,6 @@ impl App {
                 "launch request"
             }
             Effect::Launch { id, .. } | Effect::Reopen { id, .. } => {
-                self.in_flight_launches.remove(&id);
                 self.launch_not_queued(id, reason.clone());
                 "launch request"
             }
@@ -472,13 +464,19 @@ impl App {
                 self.store_notice(format!("Could not queue Kitty window focus: {reason}"));
                 "focus Kitty window"
             }
-            Effect::SendJobText { text, .. } => {
+            Effect::SendJobText { id, text, .. } => {
                 if let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut()
                     && matches!(sheet.state, launch::SheetState::LiveJob { .. })
+                    && sheet
+                        .pending_steering
+                        .as_ref()
+                        .is_some_and(|(pending_id, _)| *pending_id == id)
                 {
                     sheet.pending_steering = None;
-                    sheet.prompt = editor::PromptEditor::new(&text);
-                    sheet.prompt_scroll = 0;
+                    if !sheet.editing {
+                        sheet.prompt = editor::PromptEditor::new(&text);
+                        sheet.prompt_scroll = 0;
+                    }
                 }
                 self.store_notice(format!("Could not queue Kitty window text: {reason}"));
                 "send text to Kitty window"
@@ -1040,10 +1038,35 @@ impl App {
     }
 
     fn notice_received(&mut self, message: String) -> Vec<Effect> {
-        if let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut()
+        self.store_notice(message.clone());
+        vec![Effect::log(LogLevel::Warn, message)]
+    }
+
+    fn steering_finished(
+        &mut self,
+        id: SteeringId,
+        error: Option<String>,
+        pre_delivery: bool,
+    ) -> Vec<Effect> {
+        let matched_draft = if let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut()
             && matches!(sheet.state, launch::SheetState::LiveJob { .. })
-            && let Some(draft) = sheet.pending_steering.take()
-            && is_pre_delivery_steering_failure(&message)
+            && sheet
+                .pending_steering
+                .as_ref()
+                .is_some_and(|(pending_id, _)| *pending_id == id)
+        {
+            sheet.pending_steering.take().map(|(_, draft)| draft)
+        } else {
+            None
+        };
+        let Some(message) = error else {
+            return Vec::new();
+        };
+        if pre_delivery
+            && let Some(draft) = matched_draft
+            && let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut()
+            && matches!(sheet.state, launch::SheetState::LiveJob { .. })
+            && !sheet.editing
         {
             sheet.prompt = editor::PromptEditor::new(&draft);
             sheet.prompt_scroll = 0;
@@ -1139,51 +1162,6 @@ impl App {
         }
     }
 
-    fn track_in_flight_launches(&mut self, effects: &[Effect]) {
-        for effect in effects {
-            if let Effect::Launch { id, plan } = effect {
-                self.in_flight_launches.insert(
-                    *id,
-                    InFlightLaunch {
-                        subject: plan.subject(),
-                        worktree: plan.worktree.clone(),
-                        session: plan.session.clone(),
-                    },
-                );
-            }
-        }
-    }
-
-    fn handle_launch_finished(&mut self, id: LaunchId, report: Box<LaunchReport>) -> Vec<Effect> {
-        let in_flight = self.in_flight_launches.remove(&id);
-        let failed_outcome = match (&report.outcome, in_flight, self.now) {
-            (LaunchOutcome::Failed { step, error }, Some(launch), Some(now)) => {
-                let key = JobKey {
-                    subject: launch.subject.folded(),
-                    worktree: launch.worktree,
-                    launched_at: now,
-                    session: launch.session,
-                };
-                let outcome = JobOutcome {
-                    kind: JobOutcomeKind::Failed,
-                    recorded_at: now,
-                    detail: Some(format!("could not {step}: {error}")),
-                };
-                Some((key, outcome))
-            }
-            _ => None,
-        };
-        let mut effects = self.launch_finished(id, report);
-        if let Some((key, outcome)) = failed_outcome {
-            self.recorded_outcomes.insert(key.clone(), outcome.kind);
-            effects.push(Effect::RecordJobOutcome {
-                session: key.to_selector(),
-                outcome,
-            });
-        }
-        effects
-    }
-
     /// The Jobs' worktrees were checked: the list and detail mark them. On an
     /// error the earlier checks stay (and `c` refuses until the records read).
     fn jobs_checked(&mut self, outcome: Result<Box<JobsCheck>, String>) -> Vec<Effect> {
@@ -1275,24 +1253,6 @@ impl App {
             }
         }
     }
-}
-
-/// Whether a Kitty remote-control notice proves steering failed before paste
-/// was attempted, so the unsent steering draft can be restored safely without
-/// risking a double-paste.
-fn is_pre_delivery_steering_failure(message: &str) -> bool {
-    if message.starts_with("Steering incomplete:") || message.contains("text was delivered") {
-        return false;
-    }
-    message.starts_with("Kitty remote control is unavailable")
-        || message.starts_with("Could not list Kitty windows:")
-        || message.starts_with("No open Kitty window found for Job ")
-        || message.starts_with("Could not queue Kitty window text:")
-        || (message.starts_with("Could not send text to Kitty window:")
-            && (message.contains("invalid kitty window id")
-                || message.contains("could not verify kitty window")
-                || message.contains("is no longer open")
-                || message.contains("refusing to target")))
 }
 
 impl App {

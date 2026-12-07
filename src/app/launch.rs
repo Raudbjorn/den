@@ -66,7 +66,7 @@
 use super::{
     App, Effect, Key, LogLevel, OverlayState,
     editor::{Edit, PromptEditor},
-    event::LaunchId,
+    event::{LaunchId, SteeringId},
     linear_writes::{self, Next, Shown, Watch, Writes},
 };
 use crate::{
@@ -74,7 +74,7 @@ use crate::{
     domain::{LinearWorkflowPolicy, NextStep, Observation, RepoId, WorkItemId, facts::Reviewer},
     handoff::{
         self, InspectRequest, JobCheck, LaunchOutcome, LaunchPlan, LaunchReport, LaunchSettings,
-        PlanInput, ProjectSettings, Refusal, RefusalReason, ReopenPlan, TargetChoice,
+        LaunchStep, PlanInput, ProjectSettings, Refusal, RefusalReason, ReopenPlan, TargetChoice,
         WorkspaceView, WorktreeState, check_prompt, live, names, reviewers, short_commit, trust,
         workflows::WorkflowDirs,
     },
@@ -141,9 +141,9 @@ pub(super) struct Sheet {
     pub prompt_scroll: usize,
     /// Scroll offset for the command viewport.
     pub command_scroll: usize,
-    /// Most recently sent steering text on a LiveJob sheet, held only until
-    /// a pre-delivery failure notice restores it or another sheet action clears it.
-    pub pending_steering: Option<String>,
+    /// Most recently sent steering text on a LiveJob sheet, tagged with its
+    /// submission id so only a matching pre-delivery failure restores it.
+    pub pending_steering: Option<(SteeringId, String)>,
 }
 
 /// A Linear Issue's Start or Implement sheet (#38).
@@ -574,12 +574,13 @@ impl App {
                     sheet.prompt_scroll = 0;
                     if key == Key::Enter {
                         let effects = if text.trim().is_empty() {
-                            sheet.pending_steering = None;
                             sheet.notice =
                                 Some("Nothing sent: steering message is empty".to_owned());
                             Vec::new()
                         } else {
-                            sheet.pending_steering = Some(text.clone());
+                            let id = SteeringId(self.next_steering);
+                            self.next_steering += 1;
+                            sheet.pending_steering = Some((id, text.clone()));
                             vec![
                                 Effect::log(
                                     LogLevel::Info,
@@ -589,6 +590,7 @@ impl App {
                                     ),
                                 ),
                                 Effect::SendJobText {
+                                    id,
                                     session: check.job.session.clone(),
                                     worktree: check.job.worktree.clone(),
                                     text,
@@ -598,7 +600,6 @@ impl App {
                         self.overlay = Some(OverlayState::Launch(sheet));
                         return effects;
                     }
-                    sheet.pending_steering = None;
                 }
             }
             self.overlay = Some(OverlayState::Launch(sheet));
@@ -635,12 +636,14 @@ impl App {
                 return Vec::new();
             }
             (Key::PageDown, _) => {
-                sheet.prompt_scroll = sheet.prompt_scroll.saturating_add(1);
-                sheet.command_scroll = sheet.command_scroll.saturating_add(1);
+                let (max_prompt, max_command) = self.sheet_scroll_bounds(&sheet);
+                sheet.prompt_scroll = sheet.prompt_scroll.saturating_add(1).min(max_prompt);
+                sheet.command_scroll = sheet.command_scroll.saturating_add(1).min(max_command);
             }
             (Key::PageUp, _) => {
-                sheet.prompt_scroll = sheet.prompt_scroll.saturating_sub(1);
-                sheet.command_scroll = sheet.command_scroll.saturating_sub(1);
+                let (max_prompt, max_command) = self.sheet_scroll_bounds(&sheet);
+                sheet.prompt_scroll = sheet.prompt_scroll.min(max_prompt).saturating_sub(1);
+                sheet.command_scroll = sheet.command_scroll.min(max_command).saturating_sub(1);
             }
             (Key::Char('R'), SheetState::Ready { .. }) => {
                 sheet.edited_prompt = None;
@@ -692,14 +695,12 @@ impl App {
                 );
             }
             (Key::Char('w'), SheetState::LiveJob { check, .. }) => {
-                sheet.pending_steering = None;
                 effects = vec![Effect::FocusJobWindow {
                     session: check.job.session.clone(),
                     worktree: check.job.worktree.clone(),
                 }];
             }
             (Key::Char('s'), SheetState::LiveJob { .. }) => {
-                sheet.pending_steering = None;
                 sheet.prompt_scroll = 0;
                 sheet.editing = true;
             }
@@ -1338,6 +1339,10 @@ impl App {
             // A Live Job: ask, never launch a second one silently.
             (Some(check), _) if check.is_live() => {
                 let log = asking_log(id, &sheet.item, "a Live Job", &check);
+                sheet.prompt = PromptEditor::default();
+                sheet.prompt_scroll = 0;
+                sheet.editing = false;
+                sheet.pending_steering = None;
                 sheet.state = SheetState::LiveJob {
                     check: Box::new(check),
                     view,
@@ -1389,8 +1394,21 @@ impl App {
         report: Box<LaunchReport>,
     ) -> Vec<Effect> {
         let mut effects = vec![finished_log(id, &report)];
-        // A new Job was recorded: check the Jobs again so the list marks it.
-        if matches!(report.outcome, LaunchOutcome::Launched { .. }) {
+        let is_reopen = matches!(
+            &self.overlay,
+            Some(OverlayState::Launch(sheet))
+                if sheet.id == id && matches!(sheet.state, SheetState::Reopening { .. })
+        );
+        // A new Job (or a failed fresh launch after Verify) was recorded:
+        // check the Jobs again so the list reflects the latest records.
+        if matches!(report.outcome, LaunchOutcome::Launched { .. })
+            || (!is_reopen
+                && matches!(
+                    report.outcome,
+                    LaunchOutcome::Failed { step, .. }
+                        if !matches!(step, LaunchStep::Verify | LaunchStep::RecordJob)
+                ))
+        {
             effects.push(Effect::CheckJobs);
         }
         let Some(mut sheet) = self.current_sheet(id) else {
@@ -1436,6 +1454,12 @@ impl App {
     fn remember_checks(&mut self, item: &WorkItemId, checks: &[JobCheck]) {
         self.job_checks.retain(|c| !c.job.subject.covers(item));
         self.job_checks.extend(checks.iter().cloned());
+    }
+
+    /// Maximum `(prompt_scroll, command_scroll)` for `sheet` at `self.size`.
+    pub(super) fn sheet_scroll_bounds(&self, sheet: &Sheet) -> (usize, usize) {
+        let view = super::view::launch::build(sheet);
+        crate::ui::launch::scroll_bounds(&view, self.size)
     }
 
     /// Takes the open sheet out of the overlay when it is sheet `id`.
