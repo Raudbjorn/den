@@ -18,8 +18,9 @@ use den::{
     },
     jobs::{FileJobStore, JobRecord, JobSubject},
     launcher::{
-        KittyControl, LaunchEnvironment, clipboard_invocation, ensure_window_exists_in,
-        find_self_window_for_pid, parse_ls_entries, parse_ls_json, window_mode,
+        KittyControl, KittyControlUnavailable, LaunchEnvironment, clipboard_invocation,
+        ensure_window_exists_in, find_job_window, find_self_window_for_pid,
+        kitty_unavailable_notice_with, parse_ls_entries, parse_ls_json, window_mode,
     },
     ports::{
         JobStore, KittyWindow, LaunchError, Launcher, TerminalControl, Workspace, WorktreeAdd,
@@ -1217,40 +1218,58 @@ fn kitty_control_from_env_returns_none_when_kitty_listen_on_is_unset()
     }
     let path_with_kitty = bin.path().as_os_str().to_os_string();
 
-    assert!(
-        KittyControl::from_lookup(
+    assert_eq!(
+        KittyControl::try_from_lookup(
             |name| match name {
                 "PATH" => Some(path_with_kitty.clone()),
                 _ => None,
             },
             1000,
-        )
-        .is_none(),
-        "unset KITTY_LISTEN_ON must return None"
+        ),
+        Err(KittyControlUnavailable::ListenOnUnset),
+        "unset KITTY_LISTEN_ON must report ListenOnUnset"
     );
-    assert!(
-        KittyControl::from_lookup(
+    assert_eq!(
+        KittyControl::try_from_lookup(
             |name| match name {
                 "KITTY_LISTEN_ON" => Some("   ".into()),
                 "PATH" => Some(path_with_kitty.clone()),
                 _ => None,
             },
             1000,
-        )
-        .is_none(),
-        "blank KITTY_LISTEN_ON must return None"
+        ),
+        Err(KittyControlUnavailable::ListenOnUnset),
+        "blank KITTY_LISTEN_ON must report ListenOnUnset"
     );
-    assert!(
-        KittyControl::from_lookup(
+    assert_eq!(
+        KittyControl::try_from_lookup(
             |name| match name {
                 "KITTY_LISTEN_ON" => Some("unix:/tmp/kitty-test".into()),
                 "PATH" => Some("/nonexistent-den-test-dir".into()),
                 _ => None,
             },
             1000,
-        )
-        .is_none(),
-        "missing kitty on PATH must return None"
+        ),
+        Err(KittyControlUnavailable::KittyNotOnPath),
+        "missing kitty on PATH must report KittyNotOnPath"
+    );
+    let unset_notice = kitty_unavailable_notice_with(&WindowMode::Kitty, |name| match name {
+        "PATH" => Some(path_with_kitty.clone()),
+        _ => None,
+    });
+    assert!(
+        unset_notice.contains("KITTY_LISTEN_ON is unset") && !unset_notice.contains("not on PATH"),
+        "{unset_notice}"
+    );
+    let missing_bin_notice = kitty_unavailable_notice_with(&WindowMode::Kitty, |name| match name {
+        "KITTY_LISTEN_ON" => Some("unix:/tmp/kitty-test".into()),
+        "PATH" => Some("/nonexistent-den-test-dir".into()),
+        _ => None,
+    });
+    assert!(
+        missing_bin_notice.contains("not on PATH")
+            && !missing_bin_notice.contains("KITTY_LISTEN_ON is unset"),
+        "{missing_bin_notice}"
     );
     let ctrl = KittyControl::from_lookup(
         |name| match name {
@@ -1372,9 +1391,19 @@ fn parse_ls_json_and_find_self_window_for_pid_fail_closed_on_stale_id()
         find_self_window_for_pid(&entries, Some(20), 4242).map(|w| w.window.id),
         Some(10)
     );
-    // Stale env id 20 when NO window hosts self_pid 9999: fails closed (None),
-    // never returning window 20 or blindly trusting is_self/den_home.
-    assert!(find_self_window_for_pid(&entries, Some(20), 9999).is_none());
+    // Stale env id 20 when NO window hosts self_pid 9999: never trusts stale
+    // env id 20, and preserves the is_self / den_home fallback to window 10.
+    assert_eq!(
+        find_self_window_for_pid(&entries, Some(20), 9999).map(|w| w.window.id),
+        Some(10)
+    );
+    // When neither PID nor is_self/den_home match any window, returns None.
+    let no_markers = r#"[{"id":1,"tabs":[{"id":2,"windows":[
+      {"id":10,"pid":1111,"cwd":"/tmp/a","title":"a","is_focused":true,"is_self":false,"foreground_processes":[]},
+      {"id":20,"pid":2222,"cwd":"/tmp/b","title":"b","is_focused":false,"is_self":false,"foreground_processes":[]}
+    ]}]}]"#;
+    let bare_entries = parse_ls_entries(no_markers)?;
+    assert!(find_self_window_for_pid(&bare_entries, Some(20), 9999).is_none());
     Ok(())
 }
 
@@ -1461,11 +1490,15 @@ esac
     );
     assert!(
         log.contains(
-            "@ --to unix:/tmp/fake.sock send-text --match id:20 --bracketed-paste enable --stdin"
+            "@ --to unix:/tmp/fake.sock send-text --match id:20 --bracketed-paste=enable --stdin"
         ),
         "{log}"
     );
-    assert!(log.contains("STDIN:continue please"), "{log}");
+    assert!(
+        !log.contains("--bracketed-paste enable"),
+        "must bind enable via `=` rather than as a separate word: {log}"
+    );
+    assert!(log.contains("STDIN:continue please\n"), "{log}");
     assert!(
         log.contains("@ --to unix:/tmp/fake.sock close-window --match id:20"),
         "{log}"
@@ -1485,6 +1518,393 @@ esac
     assert!(
         !log.contains("id:10"),
         "self window must never be mutated: {log}"
+    );
+    Ok(())
+}
+
+#[test]
+fn find_job_window_prefers_session_match_over_unrelated_cwd_window() {
+    let wt = PathBuf::from("/tmp/wt-7");
+    let unrelated_shell = KittyWindow {
+        id: 11,
+        title: "zsh".to_owned(),
+        is_focused: false,
+        cwd: Some(wt.clone()),
+        foreground_cmdlines: vec![vec!["zsh".to_owned()]],
+    };
+    let job_in_wt = KittyWindow {
+        id: 22,
+        title: "claude".to_owned(),
+        is_focused: false,
+        cwd: Some(wt.clone()),
+        foreground_cmdlines: vec![vec![
+            "claude".to_owned(),
+            "-n".to_owned(),
+            "app-pr7-address-review".to_owned(),
+        ]],
+    };
+    let job_elsewhere = KittyWindow {
+        id: 33,
+        title: "claude".to_owned(),
+        is_focused: false,
+        cwd: Some(PathBuf::from("/tmp/wt-7/subdir")),
+        foreground_cmdlines: vec![vec![
+            "claude".to_owned(),
+            "-n".to_owned(),
+            "app-pr7-address-review".to_owned(),
+        ]],
+    };
+
+    // Unrelated shell appears first with the exact worktree cwd; the Job window
+    // naming the session must win.
+    assert_eq!(
+        find_job_window(
+            &[unrelated_shell.clone(), job_in_wt.clone()],
+            "app-pr7-address-review",
+            &wt
+        )
+        .map(|w| w.id),
+        Some(22)
+    );
+    // Even when the Job's cwd moved to a subdir, its session match beats the
+    // unrelated shell in the worktree root.
+    assert_eq!(
+        find_job_window(
+            &[unrelated_shell.clone(), job_elsewhere.clone()],
+            "app-pr7-address-review",
+            &wt
+        )
+        .map(|w| w.id),
+        Some(33)
+    );
+    // When two windows mention the session, prefer the one in the worktree.
+    assert_eq!(
+        find_job_window(&[job_elsewhere, job_in_wt], "app-pr7-address-review", &wt).map(|w| w.id),
+        Some(22)
+    );
+    // Fall back to cwd match only when no window names the session.
+    assert_eq!(
+        find_job_window(&[unrelated_shell], "app-pr7-address-review", &wt).map(|w| w.id),
+        Some(11)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn kitty_control_refuses_send_and_close_when_self_cannot_be_ruled_out_by_pid()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir()?;
+    let log_file = temp.path().join("kitty.log");
+    let ls_file = temp.path().join("ls.json");
+    let script = format!(
+        r#"#!/bin/sh
+cmd="$4"
+printf '%s\n' "$*" >> "{log}"
+case "$cmd" in
+  ls) cat "{ls}" ;;
+  send-text) cat >/dev/null ;;
+  close-window|focus-window) ;;
+  *) exit 1 ;;
+esac
+"#,
+        log = log_file.display(),
+        ls = ls_file.display(),
+    );
+    let fake_kitty = temp.path().join("kitty");
+    std::fs::write(&fake_kitty, script)?;
+    std::fs::set_permissions(&fake_kitty, std::fs::Permissions::from_mode(0o755))?;
+    let path_val = temp.path().as_os_str().to_os_string();
+
+    // Case 1: KITTY_WINDOW_ID=20 is stale (window 20 doesn't host self_pid 9999),
+    // and no window exposes self_pid 9999, while window 10 carries `den_home=1`.
+    // Both window 10 (self via fallback) and window 20 (unverified env id) must
+    // be refused; only clearly-distinct window 30 is allowed.
+    std::fs::write(
+        &ls_file,
+        r#"[{"id":1,"tabs":[{"id":2,"windows":[
+          {"id":10,"pid":1111,"cwd":"/tmp/den","title":"den","is_focused":true,"is_self":false,"user_vars":{"den_home":"1"},"foreground_processes":[]},
+          {"id":20,"pid":2222,"cwd":"/tmp/other","title":"other","is_focused":false,"is_self":false,"user_vars":{},"foreground_processes":[]},
+          {"id":30,"pid":3333,"cwd":"/tmp/wt-7","title":"job","is_focused":false,"is_self":false,"user_vars":{},"foreground_processes":[{"pid":3334,"cmdline":["claude","-n","app-pr7"]}]}
+        ]}]}]"#,
+    )?;
+    let ctrl = KittyControl::from_lookup(
+        |name| match name {
+            "KITTY_LISTEN_ON" => Some("unix:/tmp/fake.sock".into()),
+            "KITTY_WINDOW_ID" => Some("20".into()),
+            "PATH" => Some(path_val.clone()),
+            _ => None,
+        },
+        9999,
+    )
+    .map(|c| c.with_submit_delay(Duration::ZERO))
+    .ok_or("expected KittyControl")?;
+
+    assert!(ctrl.send_text("10", "never-hit-den-home").is_err());
+    assert!(ctrl.close_window("10").is_err());
+    assert!(ctrl.send_text("20", "never-hit-unverified-env-id").is_err());
+    assert!(ctrl.close_window("20").is_err());
+    ctrl.send_text("30", "safe-target")?;
+
+    let log_case1 = std::fs::read_to_string(&log_file)?;
+    assert!(
+        !log_case1.contains("id:10") && !log_case1.contains("id:20"),
+        "self or unverified env window must never receive send/close: {log_case1}"
+    );
+    assert!(log_case1.contains("send-text --match id:30"), "{log_case1}");
+
+    // Case 2: KITTY_WINDOW_ID=20 is set, no window exposes self_pid 9999, and
+    // NO window has is_self or den_home. Self cannot be ruled out -> fail closed
+    // for every send and close.
+    std::fs::write(&log_file, "")?;
+    std::fs::write(
+        &ls_file,
+        r#"[{"id":1,"tabs":[{"id":2,"windows":[
+          {"id":10,"pid":1111,"cwd":"/tmp/den","title":"den","is_focused":true,"is_self":false,"user_vars":{},"foreground_processes":[]},
+          {"id":20,"pid":2222,"cwd":"/tmp/wt-7","title":"job","is_focused":false,"is_self":false,"user_vars":{},"foreground_processes":[]}
+        ]}]}]"#,
+    )?;
+    let err_send = ctrl.send_text("10", "must-refuse");
+    assert!(err_send.is_err(), "expected fail-closed refusal");
+    assert!(ctrl.close_window("10").is_err());
+    assert!(ctrl.send_text("20", "must-refuse").is_err());
+    assert!(ctrl.close_window("20").is_err());
+
+    let log_case2 = std::fs::read_to_string(&log_file)?;
+    assert!(
+        !log_case2.contains("send-text") && !log_case2.contains("close-window"),
+        "must not issue send-text or close-window when self cannot be ruled out: {log_case2}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn kitty_control_reports_partial_paste_when_submit_fails_and_allows_submit_only_recovery()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir()?;
+    let log_file = temp.path().join("kitty.log");
+    let mode_file = temp.path().join("mode");
+    let ls_count = temp.path().join("ls_count");
+    let script = format!(
+        r#"#!/bin/sh
+cmd="$4"
+printf '%s\n' "$*" >> "{log}"
+mode="$(cat "{mode}")"
+case "$cmd" in
+  ls)
+    n=0
+    [ -f "{count}" ] && n="$(cat "{count}")"
+    n=$((n + 1))
+    printf '%s' "$n" > "{count}"
+    if [ "$mode" = "close-during-delay" ] && [ "$n" -ge 2 ]; then
+      printf '[{{"id":1,"tabs":[{{"id":2,"windows":[{{"id":10,"pid":4242,"is_self":true,"foreground_processes":[{{"pid":4242,"cmdline":["den"]}}]}}]}}]}}]'
+    else
+      printf '[{{"id":1,"tabs":[{{"id":2,"windows":[{{"id":10,"pid":4242,"is_self":true,"foreground_processes":[{{"pid":4242,"cmdline":["den"]}}]}},{{"id":20,"pid":5000,"cwd":"/tmp/wt-7","is_self":false,"foreground_processes":[{{"pid":5001,"cmdline":["claude","-n","app-pr7"]}}]}}]}}]}}]'
+    fi
+    ;;
+  send-text)
+    body="$(cat)"
+    printf 'STDIN:%s\n' "$body" >> "{log}"
+    if [ "$mode" = "fail-submit" ] && [ "$body" = "$(printf '\r')" ]; then
+      echo "socket closed during submit" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+        log = log_file.display(),
+        mode = mode_file.display(),
+        count = ls_count.display(),
+    );
+    let fake_kitty = temp.path().join("kitty");
+    std::fs::write(&fake_kitty, script)?;
+    std::fs::set_permissions(&fake_kitty, std::fs::Permissions::from_mode(0o755))?;
+    let path_val = temp.path().as_os_str().to_os_string();
+    let ctrl = KittyControl::from_lookup(
+        |name| match name {
+            "KITTY_LISTEN_ON" => Some("unix:/tmp/fake.sock".into()),
+            "KITTY_WINDOW_ID" => Some("10".into()),
+            "PATH" => Some(path_val.clone()),
+            _ => None,
+        },
+        4242,
+    )
+    .map(|c| c.with_submit_delay(Duration::ZERO))
+    .ok_or("expected KittyControl")?;
+
+    // 1. Target window closes during delay after paste succeeded.
+    std::fs::write(&mode_file, "close-during-delay")?;
+    let Err(err) = ctrl.send_text("20", "check ci") else {
+        return Err("expected partial paste error when window closed during delay".into());
+    };
+    assert!(
+        err.detail.contains("delivered but not submitted"),
+        "unexpected error detail: {}",
+        err.detail
+    );
+    assert!(
+        err.detail.contains("no longer open"),
+        "should retain cause: {}",
+        err.detail
+    );
+
+    // 2. Submit RPC fails after paste succeeded.
+    std::fs::write(&ls_count, "0")?;
+    std::fs::write(&mode_file, "fail-submit")?;
+    let Err(err) = ctrl.send_text("20", "check ci") else {
+        return Err("expected partial paste error when submit RPC failed".into());
+    };
+    assert!(
+        err.detail.contains("delivered but not submitted"),
+        "unexpected error detail: {}",
+        err.detail
+    );
+    assert!(
+        err.detail.contains("socket closed during submit"),
+        "should retain submit error: {}",
+        err.detail
+    );
+
+    // 3. Safe recovery: submit_window sends only `\r` without re-pasting text.
+    std::fs::write(&log_file, "")?;
+    std::fs::write(&ls_count, "0")?;
+    std::fs::write(&mode_file, "ok")?;
+    ctrl.submit_window("20")?;
+    let recovery_log = std::fs::read_to_string(&log_file)?;
+    assert!(
+        !recovery_log.contains("--bracketed-paste"),
+        "submit_window must not re-paste: {recovery_log}"
+    );
+    assert!(
+        recovery_log.contains("send-text --match id:20 --stdin"),
+        "{recovery_log}"
+    );
+    assert!(
+        recovery_log.contains("STDIN:\r\n"),
+        "submit_window must send only CR: {recovery_log:?}"
+    );
+    Ok(())
+}
+
+/// When real `kitty` is installed on PATH, drive `KittyControl::send_text`
+/// against a local Unix socket speaking Kitty's remote-control wire format and
+/// verify the exact bytes Kitty transmits contain no stray `enable` word.
+#[cfg(unix)]
+#[test]
+fn real_kitty_send_text_wire_payload_contains_no_stray_enable_word()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixListener,
+        time::Duration,
+    };
+
+    let env = LaunchEnvironment::from_env(|name| std::env::var_os(name));
+    if env.find("kitty").is_none() {
+        return Ok(());
+    }
+
+    let temp = tempfile::tempdir()?;
+    let sock_path = temp.path().join("kitty.sock");
+    let listener = UnixListener::bind(&sock_path)?;
+    let ls_data = serde_json::json!([{
+        "id": 1,
+        "tabs": [{
+            "id": 2,
+            "windows": [
+                {
+                    "id": 10,
+                    "pid": 4242,
+                    "cwd": "/tmp/den",
+                    "title": "den",
+                    "is_focused": true,
+                    "is_self": true,
+                    "foreground_processes": [{"pid": 4242, "cmdline": ["den"]}]
+                },
+                {
+                    "id": 20,
+                    "pid": 5000,
+                    "cwd": "/tmp/wt-7",
+                    "title": "job",
+                    "is_focused": false,
+                    "is_self": false,
+                    "foreground_processes": [{"pid": 5001, "cmdline": ["claude", "-n", "app-pr7"]}]
+                }
+            ]
+        }]
+    }])
+    .to_string();
+
+    let server = std::thread::spawn(move || -> Vec<String> {
+        let mut captured = Vec::new();
+        // Expect 4 connections: ls, send-text (paste), ls, send-text (\r).
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut buf = [0u8; 8192];
+            let mut msg = Vec::new();
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                msg.extend_from_slice(&buf[..n]);
+                if msg.ends_with(b"\x1b\\") && msg.windows(10).any(|w| w == b"\"cmd\":\"ls\"") {
+                    let resp = serde_json::json!({ "ok": true, "data": ls_data }).to_string();
+                    let _ = write!(stream, "\x1bP@kitty-cmd{resp}\x1b\\");
+                    let _ = stream.flush();
+                    break;
+                }
+            }
+            captured.push(String::from_utf8_lossy(&msg).into_owned());
+        }
+        captured
+    });
+
+    let socket_arg = format!("unix:{}", sock_path.display());
+    let path_os = std::env::var_os("PATH");
+    let ctrl = KittyControl::from_lookup(
+        |name| match name {
+            "KITTY_LISTEN_ON" => Some(socket_arg.clone().into()),
+            "KITTY_WINDOW_ID" => Some("10".into()),
+            "PATH" => path_os.clone(),
+            _ => None,
+        },
+        4242,
+    )
+    .map(|c| c.with_submit_delay(Duration::ZERO))
+    .ok_or("expected KittyControl with real kitty on PATH")?;
+
+    ctrl.send_text("20", "continue please")?;
+    let frames = server.join().map_err(|_| "mock kitty socket panicked")?;
+    let send_frames: Vec<&String> = frames
+        .iter()
+        .filter(|f| f.contains("\"cmd\":\"send-text\""))
+        .collect();
+    assert_eq!(send_frames.len(), 2, "expected paste + submit: {frames:?}");
+    // Base64("continue please") == "Y29udGludWUgcGxlYXNl" — exact match proves
+    // no stray "enable" prefix was transmitted on the wire.
+    assert!(
+        send_frames[0].contains("\"bracketed_paste\":\"enable\"")
+            && send_frames[0].contains("\"data\":\"base64:Y29udGludWUgcGxlYXNl\""),
+        "unexpected paste wire frame: {}",
+        send_frames[0]
+    );
+    // Base64("\r") == "DQ==".
+    assert!(
+        send_frames[1].contains("\"data\":\"base64:DQ==\""),
+        "unexpected submit wire frame: {}",
+        send_frames[1]
     );
     Ok(())
 }

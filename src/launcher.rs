@@ -322,7 +322,8 @@ pub fn parse_ls_json(raw: &str) -> Result<Vec<KittyWindow>, LaunchError> {
 
 /// Locates `den`'s own Kitty window, verifying PID ownership when resolving
 /// `KITTY_WINDOW_ID` so stale env vars (e.g. tmux reattach or Kitty restart ID
-/// reuse) cannot point at an unrelated window.
+/// reuse) cannot point at an unrelated window. Preserves `is_self` and
+/// `den_home` fallbacks when Kitty does not expose a PID match for `self_pid`.
 pub fn find_self_window_for_pid(
     windows: &[KittyLsWindow],
     env_win_id: Option<u64>,
@@ -332,14 +333,9 @@ pub fn find_self_window_for_pid(
         self_pid > 0 && (w.pid == self_pid || w.foreground_pids.contains(&self_pid))
     };
     if let Some(id) = env_win_id
-        && let Some(w) = windows.iter().find(|w| w.window.id == id)
+        && let Some(w) = windows.iter().find(|w| w.window.id == id && hosts_self(w))
     {
-        if hosts_self(w) {
-            return Some(w);
-        }
-        // Env var points at a live window that does not host `den`. Fail closed
-        // unless another window actually hosts `self_pid`.
-        return windows.iter().find(|w| hosts_self(w));
+        return Some(w);
     }
     windows
         .iter()
@@ -347,7 +343,6 @@ pub fn find_self_window_for_pid(
         .or_else(|| windows.iter().find(|w| w.is_self))
         .or_else(|| windows.iter().find(|w| w.den_home))
 }
-
 /// Validates that `win_id` is a numeric Kitty window id.
 pub fn parse_window_id(win_id: &str, operation: &str) -> Result<u64, LaunchError> {
     win_id.trim().parse::<u64>().map_err(|_| LaunchError {
@@ -373,26 +368,64 @@ pub fn ensure_window_exists_in(
     }
 }
 
-/// Finds the Kitty window matching a Job by `cwd == worktree`, falling back to
-/// a foreground command line naming `session`.
+/// Finds the Kitty window matching a Job, preferring a foreground command line
+/// naming `session` (especially in `worktree`) over a `cwd == worktree` match
+/// alone so an unrelated shell in the same worktree does not steal Job actions.
 pub fn find_job_window<'a>(
     windows: &'a [KittyWindow],
     session: &str,
     worktree: &Path,
 ) -> Option<&'a KittyWindow> {
+    let matches_cwd = |w: &KittyWindow| w.cwd.as_deref() == Some(worktree);
+    let matches_session = |w: &KittyWindow| {
+        !session.is_empty()
+            && w.foreground_cmdlines
+                .iter()
+                .any(|args| args.iter().any(|arg| arg == session))
+    };
     windows
         .iter()
-        .find(|w| w.cwd.as_deref() == Some(worktree))
-        .or_else(|| {
-            if session.is_empty() {
-                return None;
-            }
-            windows.iter().find(|w| {
-                w.foreground_cmdlines
-                    .iter()
-                    .any(|args| args.iter().any(|arg| arg == session))
-            })
-        })
+        .find(|w| matches_session(w) && matches_cwd(w))
+        .or_else(|| windows.iter().find(|w| matches_session(w)))
+        .or_else(|| windows.iter().find(|w| matches_cwd(w)))
+}
+
+/// Why [`KittyControl::try_from_lookup`] could not build a controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KittyControlUnavailable {
+    /// `KITTY_LISTEN_ON` is unset or blank.
+    ListenOnUnset,
+    /// `KITTY_LISTEN_ON` is set, but `kitty` is not on `PATH`.
+    KittyNotOnPath,
+}
+
+impl KittyControlUnavailable {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::ListenOnUnset => "Kitty remote control is unavailable (KITTY_LISTEN_ON is unset)",
+            Self::KittyNotOnPath => "Kitty remote control is unavailable (`kitty` is not on PATH)",
+        }
+    }
+}
+
+/// Diagnoses why Kitty remote control is unavailable, distinguishing an unset
+/// `KITTY_LISTEN_ON` from `kitty` missing from `PATH`.
+pub fn kitty_unavailable_notice_with(
+    window_mode: &WindowMode,
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> String {
+    if let WindowMode::Clipboard { why } = window_mode
+        && why.contains("not on PATH")
+    {
+        return KittyControlUnavailable::KittyNotOnPath.message().to_owned();
+    }
+    match KittyControl::try_from_lookup(lookup, 0) {
+        Err(reason) => reason.message().to_owned(),
+        Ok(_) => {
+            "Kitty remote control is unavailable (KITTY_LISTEN_ON is unset or `kitty` is not on PATH)"
+                .to_owned()
+        }
+    }
 }
 
 /// Kitty remote-control adapter backed by `kitty @ --to <socket>`.
@@ -411,20 +444,38 @@ impl KittyControl {
     /// Constructs a controller from the current process environment.
     /// Returns `None` unless `KITTY_LISTEN_ON` is non-empty and `kitty` is on PATH.
     pub fn from_env() -> Option<Self> {
-        Self::from_lookup(|name| std::env::var_os(name), std::process::id())
+        Self::try_from_env().ok()
+    }
+
+    /// Like [`Self::from_env`], returning why remote control is unavailable.
+    pub fn try_from_env() -> Result<Self, KittyControlUnavailable> {
+        Self::try_from_lookup(|name| std::env::var_os(name), std::process::id())
     }
 
     /// Constructs a controller from a caller-provided environment lookup.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>, self_pid: u32) -> Option<Self> {
-        let socket = lookup("KITTY_LISTEN_ON")
+        Self::try_from_lookup(lookup, self_pid).ok()
+    }
+
+    /// Like [`Self::from_lookup`], returning why remote control is unavailable.
+    pub fn try_from_lookup(
+        lookup: impl Fn(&str) -> Option<OsString>,
+        self_pid: u32,
+    ) -> Result<Self, KittyControlUnavailable> {
+        let Some(socket) = lookup("KITTY_LISTEN_ON")
             .and_then(|v| v.into_string().ok())
             .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())?;
-        let kitty_program = LaunchEnvironment::from_env(&lookup).find(KITTY_PROGRAM)?;
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(KittyControlUnavailable::ListenOnUnset);
+        };
+        let Some(kitty_program) = LaunchEnvironment::from_env(&lookup).find(KITTY_PROGRAM) else {
+            return Err(KittyControlUnavailable::KittyNotOnPath);
+        };
         let env_window_id = lookup("KITTY_WINDOW_ID")
             .and_then(|v| v.into_string().ok())
             .and_then(|raw| raw.trim().parse::<u64>().ok());
-        Some(Self {
+        Ok(Self {
             socket,
             self_pid,
             kitty_program,
@@ -432,7 +483,6 @@ impl KittyControl {
             submit_delay: Duration::from_millis(KITTY_SUBMIT_DELAY_MS),
         })
     }
-
     /// Overrides the delay between bracketed paste and submitting `\r`.
     #[must_use]
     pub fn with_submit_delay(mut self, delay: Duration) -> Self {
@@ -502,26 +552,66 @@ impl KittyControl {
                 e.detail
             ),
         })?;
-        if !entries.iter().any(|e| e.window.id == win_num) {
+        let Some(target) = entries.iter().find(|e| e.window.id == win_num) else {
             return Err(LaunchError {
                 operation: operation.to_owned(),
                 detail: format!("kitty window {win_id} is no longer open"),
             });
-        }
-        if forbid_self
-            && find_self_window_for_pid(&entries, self.env_window_id, self.self_pid)
-                .is_some_and(|w| w.window.id == win_num)
-        {
-            return Err(LaunchError {
-                operation: operation.to_owned(),
-                detail: format!("refusing to target den's own kitty window {win_num}"),
-            });
+        };
+        if forbid_self {
+            let pid_self = (self.self_pid > 0)
+                .then(|| {
+                    entries.iter().find(|w| {
+                        w.pid == self.self_pid || w.foreground_pids.contains(&self.self_pid)
+                    })
+                })
+                .flatten();
+            let resolved_self =
+                find_self_window_for_pid(&entries, self.env_window_id, self.self_pid);
+            // Fail closed whenever PID metadata cannot rule out that `win_num`
+            // is den's own window (ADR-0013: never infer safety without facts).
+            let target_is_self = resolved_self.is_some_and(|w| w.window.id == win_num)
+                || (pid_self.is_none()
+                    && (target.is_self || target.den_home || self.env_window_id == Some(win_num)));
+            if target_is_self {
+                return Err(LaunchError {
+                    operation: operation.to_owned(),
+                    detail: format!("refusing to target den's own kitty window {win_num}"),
+                });
+            }
+            if self.env_window_id.is_some() && resolved_self.is_none() {
+                return Err(LaunchError {
+                    operation: operation.to_owned(),
+                    detail: format!(
+                        "refusing to target kitty window {win_num}: could not rule out den's own window"
+                    ),
+                });
+            }
         }
         Ok(win_num)
     }
 
+    /// Submits already-pasted input in `win_id` by sending a carriage return
+    /// after verifying the window still exists and is not `den`'s own window.
+    /// Used both as the second phase of [`Self::send_text_bracketed`] and as
+    /// a safe recovery action when paste succeeded but submit failed.
+    pub fn submit_window(&self, win_id: &str) -> Result<(), LaunchError> {
+        let operation = format!("submit text in kitty window {win_id}");
+        let win_num = self.ensure_window_exists(win_id, &operation, true)?;
+        let matcher = format!("id:{win_num}");
+        self.run_kitty(
+            &operation,
+            &["send-text", "--match", &matcher, "--stdin"],
+            b"\r",
+            Duration::from_secs(KITTY_ACTION_TIMEOUT_SECS),
+        )?;
+        Ok(())
+    }
+
     /// Sends `text` via bracketed paste, waits `submit_delay`, re-verifies the
-    /// target window exists, then submits `\r`.
+    /// target window exists, then submits `\r`. If the paste succeeded but the
+    /// post-delay verification or submit RPC fails, reports that text was
+    /// delivered but not submitted so callers do not blindly resend and double-paste.
     pub fn send_text_bracketed(
         &self,
         win_id: &str,
@@ -531,14 +621,16 @@ impl KittyControl {
         let operation = format!("send text to kitty window {win_id}");
         let win_num = self.ensure_window_exists(win_id, &operation, true)?;
         let matcher = format!("id:{win_num}");
+        // Kitty's `--bracketed-paste` takes choices `disable|auto|enable`
+        // (bare flag exits 1); `=` binds the value so it cannot be mistaken
+        // for positional text.
         self.run_kitty(
             &operation,
             &[
                 "send-text",
                 "--match",
                 &matcher,
-                "--bracketed-paste",
-                "enable",
+                "--bracketed-paste=enable",
                 "--stdin",
             ],
             text.as_bytes(),
@@ -547,13 +639,15 @@ impl KittyControl {
         if !submit_delay.is_zero() {
             std::thread::sleep(submit_delay);
         }
-        self.ensure_window_exists(win_id, &operation, true)?;
-        self.run_kitty(
-            &operation,
-            &["send-text", "--match", &matcher, "--stdin"],
-            b"\r",
-            Duration::from_secs(KITTY_ACTION_TIMEOUT_SECS),
-        )?;
+        if let Err(err) = self.submit_window(win_id) {
+            return Err(LaunchError {
+                operation,
+                detail: format!(
+                    "text was delivered but not submitted ({}): focus window {win_num} to inspect or press Enter rather than resending",
+                    err.detail
+                ),
+            });
+        }
         Ok(())
     }
 }

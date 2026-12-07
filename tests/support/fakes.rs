@@ -497,6 +497,13 @@ impl FakeWorkspace {
         });
     }
 
+    /// Removes a previously registered worktree from `clone`'s listing (as `git worktree remove` does).
+    pub fn unregister_worktree(&self, clone: &str, path: &str) {
+        self.with_clone(clone, |c| {
+            c.worktrees.retain(|w| w.path != Path::new(path));
+        });
+    }
+
     /// Marks the registered worktree at `path` locked and/or prunable.
     pub fn flag_worktree(&self, clone: &str, path: &str, locked: bool, prunable: bool) {
         self.with_clone(clone, |c| {
@@ -1093,17 +1100,7 @@ impl JobStore for FakeJobs {
             .records
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(target) = records
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, r)| r.session == session && r.outcome.is_none())
-            .max_by_key(|(idx, r)| (r.launched_at, *idx))
-            .map(|(_, r)| r)
-        else {
-            return Ok(false);
-        };
-        target.outcome = Some(outcome.clone());
-        Ok(true)
+        Ok(den::jobs::apply_outcome(&mut records, session, outcome))
     }
 }
 

@@ -233,6 +233,15 @@ pub enum JobOutcomeKind {
     Abandoned,
 }
 
+impl JobOutcomeKind {
+    /// Whether this outcome is final and cannot be replaced by a later
+    /// observation. [`Self::NeedsHuman`] is an attention state that can later
+    /// transition to a terminal outcome once the Job ends.
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::NeedsHuman)
+    }
+}
+
 /// A recorded Job outcome and when den observed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobOutcome {
@@ -240,6 +249,97 @@ pub struct JobOutcome {
     pub recorded_at: Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+/// Exact identity of a recorded [`JobRecord`], disambiguating same-named
+/// sessions across different owners, worktrees, or launches.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct JobKey {
+    pub subject: JobSubject,
+    pub worktree: PathBuf,
+    pub launched_at: Timestamp,
+    pub session: String,
+}
+
+impl JobKey {
+    pub fn of(job: &JobRecord) -> Self {
+        Self {
+            subject: job.subject.folded(),
+            worktree: job.worktree.clone(),
+            launched_at: job.launched_at,
+            session: job.session.clone(),
+        }
+    }
+
+    pub fn matches(&self, job: &JobRecord) -> bool {
+        job.session == self.session
+            && job.worktree == self.worktree
+            && job.launched_at == self.launched_at
+            && job.subject.folded() == self.subject.folded()
+    }
+
+    /// Encodes this identity as a selector string for [`JobStore::update_outcome`].
+    pub fn to_selector(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| self.session.clone())
+    }
+
+    /// Parses a selector produced by [`Self::to_selector`], or `None` for a
+    /// bare session name.
+    pub fn parse_selector(selector: &str) -> Option<Self> {
+        selector
+            .starts_with('{')
+            .then(|| serde_json::from_str::<Self>(selector).ok())
+            .flatten()
+    }
+}
+
+fn can_update_outcome(existing: Option<&JobOutcome>, next: &JobOutcome) -> bool {
+    match existing {
+        None => true,
+        Some(current) => !current.kind.is_terminal() && current.kind != next.kind,
+    }
+}
+
+/// Applies `outcome` to the matching record in `jobs`.
+///
+/// `selector` is either an exact [`JobKey`] selector ([`JobKey::to_selector`])
+/// or a bare session name. A bare session name is accepted only when every
+/// matching record belongs to the same `(subject, worktree)`; when two
+/// different repos or worktrees share a session name, den refuses to guess
+/// (ADR-0013). Terminal outcomes are immutable once set, while
+/// [`JobOutcomeKind::NeedsHuman`] may transition to a terminal outcome.
+pub fn apply_outcome(jobs: &mut [JobRecord], selector: &str, outcome: &JobOutcome) -> bool {
+    let target = if let Some(key) = JobKey::parse_selector(selector) {
+        jobs.iter_mut()
+            .enumerate()
+            .filter(|(_, r)| key.matches(r))
+            .max_by_key(|(idx, r)| (r.launched_at, *idx))
+            .map(|(_, r)| r)
+    } else {
+        let mut distinct: Option<(JobSubject, &Path)> = None;
+        for record in jobs.iter().filter(|r| r.session == selector) {
+            let folded = record.subject.folded();
+            match &distinct {
+                None => distinct = Some((folded, record.worktree.as_path())),
+                Some((subject, worktree))
+                    if *subject == folded && *worktree == record.worktree.as_path() => {}
+                Some(_) => return false,
+            }
+        }
+        jobs.iter_mut()
+            .enumerate()
+            .filter(|(_, r)| r.session == selector)
+            .max_by_key(|(idx, r)| (r.launched_at, *idx))
+            .map(|(_, r)| r)
+    };
+    let Some(target) = target else {
+        return false;
+    };
+    if !can_update_outcome(target.outcome.as_ref(), outcome) {
+        return false;
+    }
+    target.outcome = Some(outcome.clone());
+    true
 }
 
 /// One launched Job.
@@ -427,6 +527,15 @@ impl FileJobStore {
         }
         files::write_atomically(&self.path, &body).map_err(|e| self.write_error(e))
     }
+
+    /// Records `outcome` on the exact Job identified by `key`.
+    pub fn update_outcome_for(
+        &self,
+        key: &JobKey,
+        outcome: &JobOutcome,
+    ) -> Result<bool, JobStoreError> {
+        self.update_outcome(&key.to_selector(), outcome)
+    }
 }
 
 impl JobStore for FileJobStore {
@@ -486,16 +595,9 @@ impl JobStore for FileJobStore {
             files::lock_exclusive(&self.lock_path(), Duration::from_secs(JOBS_LOCK_WAIT_SECS))
                 .map_err(|e| self.write_error(e))?;
         let mut jobs = self.load()?;
-        let Some(target) = jobs
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, r)| r.session == session && r.outcome.is_none())
-            .max_by_key(|(idx, r)| (r.launched_at, *idx))
-            .map(|(_, r)| r)
-        else {
+        if !apply_outcome(&mut jobs, session, outcome) {
             return Ok(false);
-        };
-        target.outcome = Some(outcome.clone());
+        }
         self.write_jobs(jobs)?;
         Ok(true)
     }

@@ -40,7 +40,7 @@ use crate::{
         facts::{LinkedPrState, PullRequestState},
         ids::same_login,
     },
-    jobs::{JobOutcome, JobOutcomeKind, JobRecord, JobSubject},
+    jobs::{JobKey, JobOutcome, JobOutcomeKind, JobRecord, JobSubject},
     ports::{Launcher, Workspace},
 };
 use jiff::Timestamp;
@@ -353,15 +353,23 @@ fn linear_assigned_complete(observation: &Observation, owner: &str) -> bool {
 
 /// Infers terminal or human-attention Job outcomes strictly from observed
 /// facts and coverage (ADR-0013). Never guesses on unknown worktree state or
-/// incomplete coverage, and skips Jobs that already carry an outcome.
+/// incomplete coverage, skips Jobs that already carry a terminal outcome, and
+/// allows [`JobOutcomeKind::NeedsHuman`] to transition to a terminal outcome.
 pub fn infer_outcomes(
     checks: &[JobCheck],
     observation: &Observation,
+    legacy_marker_prefixes: &[String],
     now: Timestamp,
-) -> Vec<(String, JobOutcome)> {
+) -> Vec<(JobKey, JobOutcome)> {
     let mut outcomes = Vec::new();
     for check in checks {
-        if check.job.outcome.is_some() || matches!(check.state, WorktreeState::Unknown(_)) {
+        if check
+            .job
+            .outcome
+            .as_ref()
+            .is_some_and(|o| o.kind.is_terminal())
+            || matches!(check.state, WorktreeState::Unknown(_))
+        {
             continue;
         }
         let outcome = match (&check.job.subject, &check.state) {
@@ -381,7 +389,7 @@ pub fn infer_outcomes(
                             pr.details.as_ref(),
                             pr.author.as_deref(),
                             &observation.viewer.login,
-                            &[],
+                            legacy_marker_prefixes,
                         );
                         points
                             .points
@@ -436,13 +444,16 @@ pub fn infer_outcomes(
                                     "worktree is gone while pull request is still open".to_owned(),
                                 ),
                             }),
-                            Some(ObservedPrState::Closed) | None => Some(JobOutcome {
+                            Some(ObservedPrState::Closed) => Some(JobOutcome {
                                 kind: JobOutcomeKind::Closed,
                                 recorded_at: now,
                                 detail: Some(
-                                    "pull request no longer open and worktree is gone".to_owned(),
+                                    "pull request observed closed and worktree is gone".to_owned(),
                                 ),
                             }),
+                            // Absence from the open-PR list does not distinguish merged from
+                            // closed; wait for an explicit state observation (ADR-0013).
+                            None => None,
                         }
                     }
                 }
@@ -459,18 +470,17 @@ pub fn infer_outcomes(
                             .read_completely(&m.pr.repo, SourceKind::PullRequests)
                     })
                 };
-                if !coverage_complete {
+                if !coverage_complete || group.members.is_empty() {
                     None
                 } else {
-                    let all_merged = !group.members.is_empty()
-                        && group.members.iter().all(|m| {
-                            !observation
-                                .pull_requests
-                                .iter()
-                                .any(|pr| pr.repo.same(&m.pr.repo) && pr.number == m.pr.number)
-                                && observed_pr_state(observation, &m.pr.repo, m.pr.number)
-                                    == Some(ObservedPrState::Merged)
-                        });
+                    let all_merged = group.members.iter().all(|m| {
+                        !observation
+                            .pull_requests
+                            .iter()
+                            .any(|pr| pr.repo.same(&m.pr.repo) && pr.number == m.pr.number)
+                            && observed_pr_state(observation, &m.pr.repo, m.pr.number)
+                                == Some(ObservedPrState::Merged)
+                    });
                     if all_merged {
                         Some(JobOutcome {
                             kind: JobOutcomeKind::Merged,
@@ -481,11 +491,21 @@ pub fn infer_outcomes(
                             ),
                         })
                     } else {
-                        Some(JobOutcome {
+                        let any_not_merged = group.members.iter().any(|m| {
+                            observation
+                                .pull_requests
+                                .iter()
+                                .any(|pr| pr.repo.same(&m.pr.repo) && pr.number == m.pr.number)
+                                || matches!(
+                                    observed_pr_state(observation, &m.pr.repo, m.pr.number),
+                                    Some(ObservedPrState::Open | ObservedPrState::Closed)
+                                )
+                        });
+                        any_not_merged.then(|| JobOutcome {
                             kind: JobOutcomeKind::Abandoned,
                             recorded_at: now,
                             detail: Some(
-                                "worktree is gone with no full landing group merge evidence"
+                                "worktree is gone while landing group has unmerged members"
                                     .to_owned(),
                             ),
                         })
@@ -512,8 +532,10 @@ pub fn infer_outcomes(
             }
             (_, WorktreeState::Present | WorktreeState::Unknown(_)) => None,
         };
-        if let Some(outcome) = outcome {
-            outcomes.push((check.job.session.clone(), outcome));
+        if let Some(outcome) = outcome
+            && check.job.outcome.as_ref().map(|o| o.kind) != Some(outcome.kind)
+        {
+            outcomes.push((JobKey::of(&check.job), outcome));
         }
     }
     outcomes

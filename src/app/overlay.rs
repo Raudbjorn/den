@@ -13,6 +13,9 @@ use crate::layout::{Layout, TerminalSize};
 pub(super) struct PaletteState {
     pub query: String,
     pub selected: usize,
+    /// Whether the palette opened from the sidebar, where sidebar-cursor
+    /// commands (`ToggleUpstream`) have a visible target.
+    pub sidebar_focus: bool,
 }
 
 /// Commands offered by the command palette.
@@ -73,14 +76,15 @@ pub const PALETTE_COMMANDS: &[PaletteEntry] = &[
     },
 ];
 
-pub(super) fn filtered_commands(query: &str) -> Vec<&'static PaletteEntry> {
+pub(super) fn filtered_commands(query: &str, sidebar_focus: bool) -> Vec<&'static PaletteEntry> {
     let q = query.trim();
-    if q.is_empty() {
-        return PALETTE_COMMANDS.iter().collect();
-    }
     PALETTE_COMMANDS
         .iter()
+        .filter(|entry| sidebar_focus || entry.command != PaletteCommand::ToggleUpstream)
         .filter(|entry| {
+            if q.is_empty() {
+                return true;
+            }
             let hay = format!("{} [{}]", entry.label, entry.shortcut).to_lowercase();
             q.split_whitespace()
                 .all(|tok| hay.contains(&tok.to_lowercase()))
@@ -89,7 +93,7 @@ pub(super) fn filtered_commands(query: &str) -> Vec<&'static PaletteEntry> {
 }
 
 pub(super) fn build_palette_view(state: &PaletteState) -> PaletteView {
-    let items: Vec<PaletteItem> = filtered_commands(&state.query)
+    let items: Vec<PaletteItem> = filtered_commands(&state.query, state.sidebar_focus)
         .into_iter()
         .map(|entry| PaletteItem {
             label: entry.label.to_owned(),
@@ -144,7 +148,10 @@ impl App {
     }
 
     pub(super) fn open_palette(&mut self) {
-        self.overlay = Some(OverlayState::Palette(PaletteState::default()));
+        self.overlay = Some(OverlayState::Palette(PaletteState {
+            sidebar_focus: self.scope.focus == Focus::Sidebar,
+            ..PaletteState::default()
+        }));
     }
 
     pub(super) fn palette_key(&mut self, mut palette: PaletteState, key: Key) -> Vec<Effect> {
@@ -155,7 +162,7 @@ impl App {
                 palette.selected = palette.selected.saturating_sub(1);
             }
             Key::Down => {
-                let count = filtered_commands(&palette.query).len();
+                let count = filtered_commands(&palette.query, palette.sidebar_focus).len();
                 if let Some(last) = count.checked_sub(1) {
                     palette.selected = (palette.selected + 1).min(last);
                 }
@@ -169,7 +176,7 @@ impl App {
                 palette.selected = 0;
             }
             Key::Enter => {
-                let filtered = filtered_commands(&palette.query);
+                let filtered = filtered_commands(&palette.query, palette.sidebar_focus);
                 if let Some(entry) = filtered.get(palette.selected) {
                     return self.run_palette_command(entry.command);
                 }
@@ -189,7 +196,16 @@ impl App {
                 Vec::new()
             }
             PaletteCommand::CopyReviewMarkers => self.copy_markers(),
-            PaletteCommand::ToggleUpstream => self.toggle_upstream(),
+            PaletteCommand::ToggleUpstream => {
+                // `toggle_upstream` reads the sidebar cursor (`app/upstream.rs`);
+                // mirror the direct `u` guard (`app/mod.rs`) so invoking from
+                // the list never mutates a fork left under the sidebar cursor.
+                if self.scope.focus == Focus::Sidebar {
+                    self.toggle_upstream()
+                } else {
+                    Vec::new()
+                }
+            }
             PaletteCommand::FocusLiveJob => self.focus_live_job(),
             PaletteCommand::Quit => vec![Effect::Quit],
         }

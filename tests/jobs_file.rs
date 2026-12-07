@@ -17,8 +17,8 @@ use den::{
     domain::{LinearIssueId, NextStep, RepoId, WorkItemId, facts::PullRequestRef},
     handoff::PermissionMode,
     jobs::{
-        FileJobStore, JOBS_FILE, JOBS_FORMAT, JobOutcome, JobOutcomeKind, JobRecord, JobStoreError,
-        JobSubject, LandedMember, LandingGroupSubject, MAX_JOBS_BYTES,
+        FileJobStore, JOBS_FILE, JOBS_FORMAT, JobKey, JobOutcome, JobOutcomeKind, JobRecord,
+        JobStoreError, JobSubject, LandedMember, LandingGroupSubject, MAX_JOBS_BYTES,
     },
     ports::JobStore,
 };
@@ -745,5 +745,113 @@ fn a_format_7_file_is_refused_as_newer_and_kept_by_load_and_update_outcome()
         "{update_err:?}"
     );
     assert_eq!(fs::read(store.path())?, before);
+    Ok(())
+}
+
+#[test]
+fn needs_human_outcome_can_update_to_a_terminal_outcome_which_then_stays_immutable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let store = FileJobStore::in_state_dir(temp.path());
+    let rec = store_record();
+    store.record(&rec)?;
+    let key = JobKey::of(&rec);
+    let t1: jiff::Timestamp = "2026-11-19T12:30:00Z".parse()?;
+    let t2: jiff::Timestamp = "2026-11-19T13:00:00Z".parse()?;
+    let t3: jiff::Timestamp = "2026-11-19T13:30:00Z".parse()?;
+
+    let needs_human = JobOutcome {
+        kind: JobOutcomeKind::NeedsHuman,
+        recorded_at: t1,
+        detail: Some("session idle with review points needing a decision".to_owned()),
+    };
+    assert!(store.update_outcome_for(&key, &needs_human)?);
+    // Repeating NeedsHuman is a no-op.
+    assert!(!store.update_outcome_for(&key, &needs_human)?);
+
+    // Transitioning NeedsHuman -> terminal Merged succeeds.
+    let merged = JobOutcome {
+        kind: JobOutcomeKind::Merged,
+        recorded_at: t2,
+        detail: Some("pull request observed merged".to_owned()),
+    };
+    assert!(store.update_outcome_for(&key, &merged)?);
+    assert_eq!(store.load()?[0].outcome, Some(merged.clone()));
+
+    // Once terminal, neither another terminal outcome nor NeedsHuman overwrites it.
+    let closed = JobOutcome {
+        kind: JobOutcomeKind::Closed,
+        recorded_at: t3,
+        detail: None,
+    };
+    assert!(!store.update_outcome_for(&key, &closed)?);
+    assert!(!store.update_outcome_for(&key, &needs_human)?);
+    assert_eq!(store.load()?[0].outcome, Some(merged));
+    Ok(())
+}
+
+#[test]
+fn same_named_repos_from_different_owners_do_not_cross_update_each_other()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let store = FileJobStore::in_state_dir(temp.path());
+    let earlier: jiff::Timestamp = "2026-11-19T12:00:00Z".parse()?;
+    let newer: jiff::Timestamp = "2026-11-19T13:00:00Z".parse()?;
+
+    // Both alice/app#7 (older) and bob/app#7 (newer) share the exact same
+    // `names::pr_session_name`: "app-pr7-address-review".
+    let alice_repo = RepoId::new("alice", "app");
+    let bob_repo = RepoId::new("bob", "app");
+    let shared_session = "app-pr7-address-review".to_owned();
+    let alice_job = JobRecord {
+        subject: JobSubject::GitHub(WorkItemId::PullRequest {
+            repo: alice_repo.clone(),
+            number: 7,
+        }),
+        next_step: NextStep::AddressReview,
+        target: alice_repo,
+        main_clone: "/home/me/dev/alice/app".into(),
+        worktree: "/home/me/dev/alice/app/.claude/worktrees/feature-7".into(),
+        branch: "feature-7".to_owned(),
+        session: shared_session.clone(),
+        launched_at: earlier,
+        permission_mode: None,
+        outcome: None,
+    };
+    let bob_job = JobRecord {
+        subject: JobSubject::GitHub(WorkItemId::PullRequest {
+            repo: bob_repo.clone(),
+            number: 7,
+        }),
+        next_step: NextStep::AddressReview,
+        target: bob_repo,
+        main_clone: "/home/me/dev/bob/app".into(),
+        worktree: "/home/me/dev/bob/app/.claude/worktrees/feature-7".into(),
+        branch: "feature-7".to_owned(),
+        session: shared_session.clone(),
+        launched_at: newer,
+        permission_mode: None,
+        outcome: None,
+    };
+    store.record(&alice_job)?;
+    store.record(&bob_job)?;
+
+    let abandoned = JobOutcome {
+        kind: JobOutcomeKind::Abandoned,
+        recorded_at: newer,
+        detail: Some("worktree is gone".to_owned()),
+    };
+    // A bare ambiguous session name refuses to guess and updates neither.
+    assert!(!store.update_outcome(&shared_session, &abandoned)?);
+    let after_bare = store.load()?;
+    assert_eq!(after_bare[0].outcome, None);
+    assert_eq!(after_bare[1].outcome, None);
+
+    // Exact JobKey selector updates ONLY alice's older job, leaving bob's newer live job untouched.
+    let alice_key = JobKey::of(&alice_job);
+    assert!(store.update_outcome(&alice_key.to_selector(), &abandoned)?);
+    let loaded = store.load()?;
+    assert_eq!(loaded[0].outcome, Some(abandoned));
+    assert_eq!(loaded[1].outcome, None);
     Ok(())
 }

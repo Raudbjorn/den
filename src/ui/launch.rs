@@ -2,11 +2,13 @@
 //! the header and body (the footer stays, with the sheet's keys).
 //!
 //! When the sheet has more lines than rows, sections give way in this order:
-//! the fields' notes move onto their value's line, then go, then fields are cut,
-//! then the command, then the prompt, then a Request review's reviewers; the
-//! Work Item, its status and the Linear writes (#38: one teal line each,
-//! above the command, never wrapped) get space before the messages (refusals,
-//! evidence, what a launch did).
+//! the fields' notes move onto their value's line, then go; next the
+//! scrollable command and prompt shrink toward their minimum viewports so
+//! compact metadata (`TARGET`, `BASE`, `WORKTREE`, …) stays visible; only
+//! then are compact fields cut, then the command, then the prompt, then a
+//! Request review's reviewers. The Work Item, its status and the Linear writes
+//! (#38: one teal line each, above the command, never wrapped) get space
+//! before the messages (refusals, evidence, what a launch did).
 
 use super::{
     Theme, UiError, glyphs, templates,
@@ -25,10 +27,16 @@ pub const LABEL_COLS: u16 = 12;
 const CHROME_ROWS: u16 = 3;
 /// The most rows the prompt field takes.
 pub const PROMPT_MAX_ROWS: usize = 12;
+/// Minimum rows kept for a present prompt when reserving space for compact
+/// metadata fields, so both stay visible at 80×24.
+const PROMPT_MIN_ROWS: usize = 2;
 /// The most rows a Request review's reviewers field takes.
 const REVIEWERS_MAX_ROWS: usize = 2;
 /// The most rows the command takes.
 pub const COMMAND_MAX_ROWS: usize = 8;
+/// Minimum rows kept for a present command when reserving space for compact
+/// metadata fields, so both stay visible at 80×24.
+const COMMAND_MIN_ROWS: usize = 2;
 /// The most rows the title takes.
 const TITLE_MAX_ROWS: usize = 2;
 
@@ -111,6 +119,11 @@ pub fn lines(sheet: &LaunchSheet, width: usize, rows: usize, glyphs: glyphs::Gly
     let full_fields = field_lines(&sheet.fields, width, glyphs, Notes::OwnLine);
     let inline_fields = field_lines(&sheet.fields, width, glyphs, Notes::Inline);
     let compact_fields = field_lines(&sheet.fields, width, glyphs, Notes::Hidden);
+    let prompt_wrapped = sheet
+        .prompt
+        .as_ref()
+        .map(|p| (p.editing, wrap_input_rows(p, width, glyphs)));
+    let command_wrapped = sheet.command.as_ref().map(|c| text::wrap(c, width));
 
     // Give rows out by importance; spacers only when there is room for them.
     let spacer = || (String::new(), String::new(), LineStyle::Plain);
@@ -119,25 +132,45 @@ pub fn lines(sheet: &LaunchSheet, width: usize, rows: usize, glyphs: glyphs::Gly
     let linear_writes = take(&linear_writes, usize::MAX, &mut left, width, glyphs);
     let messages = take(&messages, usize::MAX, &mut left, width, glyphs);
     let reviewers = take(&reviewers, REVIEWERS_MAX_ROWS, &mut left, width, glyphs);
-    let prompt_cap = PROMPT_MAX_ROWS.min(left);
-    let prompt = sheet
-        .prompt
+
+    // Reserve rows for compact launch metadata before expanding the scrollable
+    // prompt and command viewports beyond their floors, so TARGET/BASE/WORKTREE
+    // stay visible at 80×24 while Enter can launch.
+    let prompt_want = prompt_wrapped
         .as_ref()
-        .map(|p| {
-            let scrolled = input_lines("PROMPT", p, width, prompt_cap, sheet.prompt_scroll, glyphs);
-            if p.editing {
+        .map_or(0, |(_, (rows, _))| rows.len().min(PROMPT_MAX_ROWS));
+    let command_want = command_wrapped
+        .as_ref()
+        .map_or(0, |rows| rows.len().min(COMMAND_MAX_ROWS));
+    let prompt_floor = prompt_want.min(PROMPT_MIN_ROWS);
+    let command_floor = command_want.min(COMMAND_MIN_ROWS);
+    let fields_reserve = compact_fields
+        .len()
+        .min(left.saturating_sub(prompt_floor + command_floor));
+    let viewport_left = left - fields_reserve;
+    let command_reserve = command_floor.min(viewport_left.saturating_sub(prompt_floor));
+    let prompt_cap = prompt_want.min(viewport_left - command_reserve);
+    let prompt = prompt_wrapped
+        .map(|(editing, (rows, cursor_row))| {
+            let scrolled = slice_input_lines(
+                "PROMPT",
+                rows,
+                cursor_row,
+                editing,
+                prompt_cap,
+                sheet.prompt_scroll,
+            );
+            if editing {
                 take(&scrolled, prompt_cap, &mut left, width, glyphs)
             } else {
                 take_with_more(&scrolled, prompt_cap, &mut left, width, glyphs)
             }
         })
         .unwrap_or_default();
-    let command_cap = COMMAND_MAX_ROWS.min(left);
-    let command = sheet
-        .command
-        .as_ref()
-        .map(|c| {
-            let scrolled = command_lines(c, width, command_cap, sheet.command_scroll);
+    let command_cap = command_want.min(viewport_left.saturating_sub(prompt.len()));
+    let command = command_wrapped
+        .map(|rows| {
+            let scrolled = slice_command_lines(rows, command_cap, sheet.command_scroll);
             take_with_more(&scrolled, command_cap, &mut left, width, glyphs)
         })
         .unwrap_or_default();
@@ -238,10 +271,9 @@ fn take_with_more(
     kept
 }
 
-/// Command lines wrapped to `width` and scrolled by `scroll`, keeping the
-/// `"COMMAND"` label on the first visible row.
-fn command_lines(command: &str, width: usize, max_rows: usize, scroll: usize) -> Vec<Line> {
-    let rows = text::wrap(command, width);
+/// Wrapped command lines scrolled by `scroll`, keeping the `"COMMAND"` label on
+/// the first visible row.
+fn slice_command_lines(rows: Vec<String>, max_rows: usize, scroll: usize) -> Vec<Line> {
     let first = scroll.min(rows.len().saturating_sub(max_rows));
     rows.into_iter()
         .skip(first)
@@ -309,6 +341,15 @@ fn input_lines(
     scroll: usize,
     glyphs: glyphs::Glyphs,
 ) -> Vec<Line> {
+    let (rows, cursor_row) = wrap_input_rows(prompt, width, glyphs);
+    slice_input_lines(label, rows, cursor_row, prompt.editing, max_rows, scroll)
+}
+
+fn wrap_input_rows(
+    prompt: &PromptField,
+    width: usize,
+    glyphs: glyphs::Glyphs,
+) -> (Vec<String>, usize) {
     let mut chars: Vec<String> = prompt.text.chars().map(String::from).collect();
     let cursor = prompt.cursor.min(chars.len());
     if prompt.editing {
@@ -334,14 +375,25 @@ fn input_lines(
         }
     }
     rows.push(row);
-    let first = if prompt.editing {
+    (rows, cursor_row)
+}
+
+fn slice_input_lines(
+    label: &str,
+    rows: Vec<String>,
+    cursor_row: usize,
+    editing: bool,
+    max_rows: usize,
+    scroll: usize,
+) -> Vec<Line> {
+    let first = if editing {
         cursor_row
             .saturating_sub(max_rows.saturating_sub(1))
             .min(rows.len())
     } else {
         scroll.min(rows.len().saturating_sub(max_rows))
     };
-    let style = if prompt.editing {
+    let style = if editing {
         LineStyle::InputActive
     } else {
         LineStyle::Input

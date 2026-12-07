@@ -1151,3 +1151,160 @@ fn command_palette_opens_filters_and_dispatches_the_chosen_command() {
     let effects = harness.key(Key::Enter);
     assert!(effects.contains(&Effect::Quit), "{effects:?}");
 }
+
+#[test]
+fn palette_toggle_upstream_requires_sidebar_focus_and_never_mutates_from_list() {
+    use den::{domain::UpstreamTargets, ordering::Scope};
+    use std::sync::Arc;
+    use support::{
+        build::repo_id,
+        fakes::{FakeCache, FakeUpstreams},
+    };
+
+    let fork = "octo/fork-a";
+    let upstream = "upstream-org/fork-a";
+    let other_repo = "octo/repo-b";
+    let store = Arc::new(FakeUpstreams::default());
+    let mut harness =
+        Harness::with_stores(Ok(launch_config(&[])), FakeCache::default(), store.clone());
+    harness.answer(Ok(ObservationBuilder::new()
+        .owner("octo")
+        .fork(fork, Some(upstream))
+        .repo(other_repo)
+        .pull_request(pr(fork, 1).author(ME).changes_requested())
+        .pull_request(pr(other_repo, 2).author(ME).changes_requested())
+        .build()));
+    harness.start();
+
+    // Focus the sidebar and park its cursor on fork A (`octo/fork-a`).
+    press(&mut harness, Key::Tab);
+    assert!(harness.view.sidebar.focused);
+    let fork_scope = Scope::Repo(repo_id(fork));
+    let Some(fork_row_idx) = harness
+        .view
+        .sidebar
+        .rows
+        .iter()
+        .position(|row| row.scope == fork_scope)
+    else {
+        assert!(
+            harness
+                .view
+                .sidebar
+                .rows
+                .iter()
+                .any(|row| row.scope == fork_scope),
+            "fork row missing from sidebar: {:?}",
+            harness.view.sidebar.rows
+        );
+        return;
+    };
+    while harness.view.sidebar.cursor != Some(fork_row_idx) {
+        let before = harness.view.sidebar.cursor;
+        let key = if before.is_some_and(|c| c > fork_row_idx) {
+            Key::Up
+        } else {
+            Key::Down
+        };
+        press(&mut harness, key);
+        assert_ne!(before, harness.view.sidebar.cursor, "sidebar cursor stuck");
+    }
+
+    // Return to the list and select the PR in repository B (`octo/repo-b`).
+    press(&mut harness, Key::Tab);
+    assert!(!harness.view.sidebar.focused);
+    let Some(repo_b_idx) = harness
+        .view
+        .list
+        .rows
+        .iter()
+        .position(|row| row.repo == other_repo)
+    else {
+        assert!(
+            harness
+                .view
+                .list
+                .rows
+                .iter()
+                .any(|row| row.repo == other_repo),
+            "repo B item missing from list: {:?}",
+            harness.view.list.rows
+        );
+        return;
+    };
+    while harness.view.list.selected != Some(repo_b_idx) {
+        let before = harness.view.list.selected;
+        let key = if before.is_some_and(|s| s > repo_b_idx) {
+            Key::Up
+        } else {
+            Key::Down
+        };
+        press(&mut harness, key);
+        assert_ne!(before, harness.view.list.selected, "list selection stuck");
+    }
+
+    // Open the command palette from the list: Toggle upstream must not be offered
+    // and must not mutate fork A's persisted upstream setting.
+    press(&mut harness, Key::Char(':'));
+    match &harness.view.overlay {
+        Some(Overlay::Palette(palette)) => {
+            assert!(
+                !palette
+                    .items
+                    .iter()
+                    .any(|item| item.label.to_lowercase().contains("upstream")),
+                "list palette should not offer sidebar-only upstream toggle: {:?}",
+                palette.items
+            );
+        }
+        other => {
+            assert!(matches!(other, Some(Overlay::Palette(_))), "{other:?}");
+            return;
+        }
+    }
+    for ch in "upstream".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    let effects = harness.key(Key::Enter);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::StoreUpstreams { .. })),
+        "unexpected upstream store from list palette: {effects:?}"
+    );
+    assert!(store.stored().is_empty(), "{:?}", store.stored());
+    assert_eq!(harness.view.sidebar.rows[fork_row_idx].upstream, None);
+
+    // Close the palette, focus the sidebar (visibly on fork A), and toggle via palette.
+    press(&mut harness, Key::Esc);
+    press(&mut harness, Key::Tab);
+    assert!(harness.view.sidebar.focused);
+    assert_eq!(harness.view.sidebar.cursor, Some(fork_row_idx));
+    press(&mut harness, Key::Char(':'));
+    for ch in "upstream".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    match &harness.view.overlay {
+        Some(Overlay::Palette(palette)) => {
+            assert_eq!(palette.items.len(), 1, "{:?}", palette.items);
+            assert_eq!(palette.items[0].shortcut, "u");
+        }
+        other => {
+            assert!(matches!(other, Some(Overlay::Palette(_))), "{other:?}");
+            return;
+        }
+    }
+    let effects = harness.key(Key::Enter);
+    for effect in &effects {
+        harness.perform(effect);
+    }
+    assert_eq!(
+        store.stored(),
+        vec![UpstreamTargets::new([repo_id(fork)])],
+        "sidebar palette should toggle the fork under the sidebar cursor"
+    );
+    assert_eq!(
+        harness.view.sidebar.rows[fork_row_idx].upstream.as_deref(),
+        Some(upstream)
+    );
+}

@@ -119,11 +119,22 @@ pub fn build(sheet: &Sheet) -> LaunchSheet {
                 }
                 _ => "has a Live Job".to_owned(),
             };
-            view.headline = match &sheet.launch_refused {
-                None => format!("This Work Item {which}: open existing or start fresh?"),
-                Some(_) => format!("This Work Item {which}: open existing?"),
+            view.headline = if sheet.editing {
+                "Steer this Live Job: type a message, ⏎ sends it, esc cancels".to_owned()
+            } else {
+                match &sheet.launch_refused {
+                    None => format!("This Work Item {which}: open existing or start fresh?"),
+                    Some(_) => format!("This Work Item {which}: open existing?"),
+                }
             };
             view.fields = job_fields(check);
+            if sheet.editing {
+                view.prompt = Some(PromptField {
+                    text: sheet.prompt.text(),
+                    cursor: sheet.prompt.cursor(),
+                    editing: true,
+                });
+            }
             view.messages.push(message(
                 &format!(
                     "o open existing: a new window in this worktree, resuming session {}",
@@ -133,6 +144,10 @@ pub fn build(sheet: &Sheet) -> LaunchSheet {
             ));
             view.messages.push(message(
                 "w focus window: bring this Job's open Kitty window to the front",
+                Tone::Plain,
+            ));
+            view.messages.push(message(
+                "s steer: send a prompt message to this Job's open Kitty window",
                 Tone::Plain,
             ));
             view.messages.push(match &sheet.launch_refused {

@@ -11,16 +11,17 @@
 //! new target. Elsewhere `u` changes nothing and says why.
 //!
 //! Live Jobs (#14): when the inspection finds a Live Job for the Work Item, the
-//! sheet asks "open existing or start fresh?" (`o` / `f`). Open existing plans
-//! a window resuming the Job's session (`Enter` opens it); start fresh inspects
-//! again for suffixed names and continues as a normal launch. A Job whose
-//! worktree state is unknown is explained; only an explicit `f` launches.
+//! sheet asks "open existing or start fresh?" (`o` / `f`), and also lets the
+//! user focus (`w`) or steer (`s`) the Job's open Kitty window. Open existing
+//! plans a window resuming the Job's session (`Enter` opens it); start fresh
+//! inspects again for suffixed names and continues as a normal launch. A Job
+//! whose worktree state is unknown is explained; only an explicit `f` launches.
 //! A Live Job stays reopenable when a fresh launch is refused (for example,
 //! the PR has no Next Step while its checks run): the sheet then inspects the
-//! Job's own worktree and offers only `o`. `u` works on the question too (a
-//! fork's Upstream target refused, a fresh start on the fork wanted): switching
-//! the target forgets a fresh start, so the question is asked again for it.
-//!
+//! Job's own worktree and offers only `o` (plus `w` / `s` for its window). `u`
+//! works on the question too (a fork's Upstream target refused, a fresh start
+//! on the fork wanted): switching the target forgets a fresh start, so the
+//! question is asked again for it.
 //! Request review (#39): the sheet also lists the reviewers the Job will ask,
 //! starting from the Decision's suggested reviewers. `r` edits them (logins
 //! and `org/team`s, comma- or space-separated); `Enter`, `Esc` or `Tab` stop
@@ -563,6 +564,35 @@ impl App {
                 && matches!(key, Key::Enter | Key::Esc | Key::Tab)
             {
                 sheet.editing = false;
+                if let SheetState::LiveJob { check, .. } = &sheet.state {
+                    let text = sheet.prompt.text();
+                    sheet.prompt = PromptEditor::default();
+                    sheet.prompt_scroll = 0;
+                    if key == Key::Enter {
+                        let effects = if text.trim().is_empty() {
+                            sheet.notice =
+                                Some("Nothing sent: steering message is empty".to_owned());
+                            Vec::new()
+                        } else {
+                            vec![
+                                Effect::log(
+                                    LogLevel::Info,
+                                    format!(
+                                        "launch sheet {} steering {} (session {})",
+                                        sheet.id.0, sheet.item, check.job.session
+                                    ),
+                                ),
+                                Effect::SendJobText {
+                                    session: check.job.session.clone(),
+                                    worktree: check.job.worktree.clone(),
+                                    text,
+                                },
+                            ]
+                        };
+                        self.overlay = Some(OverlayState::Launch(sheet));
+                        return effects;
+                    }
+                }
             }
             self.overlay = Some(OverlayState::Launch(sheet));
             return Vec::new();
@@ -651,6 +681,11 @@ impl App {
                     session: check.job.session.clone(),
                     worktree: check.job.worktree.clone(),
                 }];
+            }
+            (Key::Char('s'), SheetState::LiveJob { .. }) => {
+                sheet.prompt = PromptEditor::default();
+                sheet.prompt_scroll = 0;
+                sheet.editing = true;
             }
             (
                 Key::Char('f'),

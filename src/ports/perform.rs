@@ -83,29 +83,11 @@ pub fn perform(effect: &Effect, ports: &Ports) -> Vec<Event> {
             )),
         }],
         Effect::FocusJobWindow { session, worktree } => {
-            let Some(control) = ports.terminal_control.as_ref() else {
-                return vec![Event::Notice {
-                    message: "Kitty remote control is unavailable (KITTY_LISTEN_ON is unset)"
-                        .to_owned(),
-                }];
+            let (control, win_id) = match resolve_job_window(ports, session, worktree) {
+                Ok(found) => found,
+                Err(notice) => return vec![notice],
             };
-            let windows = match control.list_windows() {
-                Ok(windows) => windows,
-                Err(error) => {
-                    return vec![Event::Notice {
-                        message: format!("Could not list Kitty windows: {error}"),
-                    }];
-                }
-            };
-            let Some(win) = crate::launcher::find_job_window(&windows, session, worktree) else {
-                return vec![Event::Notice {
-                    message: format!(
-                        "No open Kitty window found for Job {session} ({})",
-                        worktree.display()
-                    ),
-                }];
-            };
-            match control.focus_window(&win.id.to_string()) {
+            match control.focus_window(&win_id.to_string()) {
                 Ok(()) => Vec::new(),
                 Err(error) => vec![Event::Notice {
                     message: format!("Could not focus Kitty window: {error}"),
@@ -117,33 +99,20 @@ pub fn perform(effect: &Effect, ports: &Ports) -> Vec<Event> {
             worktree,
             text,
         } => {
-            let Some(control) = ports.terminal_control.as_ref() else {
-                return vec![Event::Notice {
-                    message: "Kitty remote control is unavailable (KITTY_LISTEN_ON is unset)"
-                        .to_owned(),
-                }];
+            let (control, win_id) = match resolve_job_window(ports, session, worktree) {
+                Ok(found) => found,
+                Err(notice) => return vec![notice],
             };
-            let windows = match control.list_windows() {
-                Ok(windows) => windows,
-                Err(error) => {
-                    return vec![Event::Notice {
-                        message: format!("Could not list Kitty windows: {error}"),
-                    }];
-                }
-            };
-            let Some(win) = crate::launcher::find_job_window(&windows, session, worktree) else {
-                return vec![Event::Notice {
-                    message: format!(
-                        "No open Kitty window found for Job {session} ({})",
-                        worktree.display()
-                    ),
-                }];
-            };
-            match control.send_text(&win.id.to_string(), text) {
+            match control.send_text(&win_id.to_string(), text) {
                 Ok(()) => Vec::new(),
-                Err(error) => vec![Event::Notice {
-                    message: format!("Could not send text to Kitty window: {error}"),
-                }],
+                Err(error) => {
+                    let message = if error.detail.contains("delivered but not submitted") {
+                        format!("Steering incomplete: {error}")
+                    } else {
+                        format!("Could not send text to Kitty window: {error}")
+                    };
+                    vec![Event::Notice { message }]
+                }
             }
         }
         Effect::ReadLinearIssue { id, request } => vec![Event::LinearIssueRead {
@@ -172,4 +141,31 @@ pub fn perform(effect: &Effect, ports: &Ports) -> Vec<Event> {
         }],
         Effect::Quit | Effect::Log(_) => Vec::new(),
     }
+}
+
+fn resolve_job_window<'a>(
+    ports: &'a Ports,
+    session: &str,
+    worktree: &std::path::Path,
+) -> Result<(&'a dyn super::TerminalControl, u64), Event> {
+    let Some(control) = ports.terminal_control.as_deref() else {
+        return Err(Event::Notice {
+            message: crate::launcher::kitty_unavailable_notice_with(
+                &ports.launcher.window_mode(),
+                |name| std::env::var_os(name),
+            ),
+        });
+    };
+    let windows = control.list_windows().map_err(|error| Event::Notice {
+        message: format!("Could not list Kitty windows: {error}"),
+    })?;
+    let Some(win) = crate::launcher::find_job_window(&windows, session, worktree) else {
+        return Err(Event::Notice {
+            message: format!(
+                "No open Kitty window found for Job {session} ({})",
+                worktree.display()
+            ),
+        });
+    };
+    Ok((control, win.id))
 }

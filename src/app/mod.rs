@@ -31,9 +31,10 @@ use crate::{
         facts::{MemberStateAttempt, PullRequestRef},
     },
     handoff::{
-        JobCheck, JobsCheck,
+        JobCheck, JobsCheck, LaunchOutcome, LaunchReport, WorktreeState,
         prompts::{Prompts, PromptsError},
     },
+    jobs::{JobKey, JobOutcome, JobOutcomeKind, JobSubject},
     layout::{Layout, TerminalSize},
     ordering,
     ports::{
@@ -44,7 +45,7 @@ use crate::{
 };
 use jiff::Timestamp;
 use scope::ScopeState;
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// The sheet over the screen, if any, with its state.
 #[derive(Debug, Clone)]
@@ -64,6 +65,17 @@ struct HeldAnswer {
     id: SurveyId,
     outcome: Result<Box<Observation>, SurveyFailure>,
     now: Timestamp,
+}
+
+/// Identity of an in-flight launch or reopen so a failure can be routed
+/// through `Effect::RecordJobOutcome` even if the sheet was closed.
+enum InFlightLaunch {
+    Launch {
+        subject: JobSubject,
+        worktree: PathBuf,
+        session: String,
+    },
+    Reopen(JobKey),
 }
 
 pub struct App {
@@ -147,6 +159,20 @@ pub struct App {
     linear_unsaved: bool,
     /// What the last `m` did (#77), and for which Work Item.
     copied: Option<(WorkItemId, Result<(), String>)>,
+    /// One-off notice for the header when no launch sheet is open (e.g. a
+    /// failed Kitty window focus from the main list or palette).
+    notice: Option<String>,
+    /// A Job check arrived while a survey round was in flight (or only cached
+    /// data was shown); recheck Jobs once the survey finishes cleanly.
+    recheck_jobs_after_survey: bool,
+    /// Missing-worktree terminal candidates awaiting a second fresh check
+    /// before persisting, so a restored worktree is never marked abandoned.
+    pending_outcome_checks: BTreeMap<JobKey, JobOutcomeKind>,
+    /// Outcomes already sent to the Store lane, avoiding duplicates while a
+    /// concurrent Remote-lane `CheckJobs` still reads the earlier file.
+    recorded_outcomes: BTreeMap<JobKey, JobOutcomeKind>,
+    /// Launches and reopens currently running on the Remote lane.
+    in_flight_launches: BTreeMap<LaunchId, InFlightLaunch>,
 }
 
 impl App {
@@ -191,6 +217,11 @@ impl App {
             upstream_problem: None,
             copied: None,
             start_note: None,
+            notice: None,
+            recheck_jobs_after_survey: false,
+            pending_outcome_checks: BTreeMap::new(),
+            recorded_outcomes: BTreeMap::new(),
+            in_flight_launches: BTreeMap::new(),
         }
     }
 
@@ -270,8 +301,15 @@ impl App {
             }
             Event::CacheLoaded { outcome } => self.cache_loaded(outcome),
             Event::CacheStored { outcome } => cache_stored(outcome),
-            Event::LaunchInspected { id, view } => self.launch_inspected(id, view),
-            Event::LaunchFinished { id, report } => self.launch_finished(id, report),
+            Event::LaunchInspected { id, view } => {
+                for check in &view.job_checks {
+                    if check.state != WorktreeState::Missing {
+                        self.pending_outcome_checks.remove(&JobKey::of(&check.job));
+                    }
+                }
+                self.launch_inspected(id, view)
+            }
+            Event::LaunchFinished { id, report } => self.handle_launch_finished(id, report),
             Event::LinearIssueRead { id, read } => self.linear_issue_read(id, *read),
             Event::LinearWriteFinished { id, write, outcome } => {
                 self.linear_write_finished(id, write, *outcome)
@@ -282,12 +320,14 @@ impl App {
             Event::Notice { message } => self.notice_received(message),
         };
         effects.extend(self.finish_land_check());
+        effects.extend(self.finish_job_outcome_check());
+        self.track_in_flight_launches(&effects);
         (self.view(), effects)
     }
 
     /// The current ViewModel, without changing anything.
     pub fn view(&self) -> ViewModel {
-        view::build(&view::State {
+        let mut vm = view::build(&view::State {
             config: &self.config,
             surveying: self.running.is_some(),
             observation: self.shown.as_ref().map(|s| &s.observation),
@@ -311,8 +351,14 @@ impl App {
             upstream_note: self.upstream_note(),
             legacy_marker_prefixes: self.policies.legacy_marker_prefixes(),
             copied: self.copied.as_ref(),
-            start_note: self.start_note.as_deref(),
-        })
+            start_note: self.notice.as_deref().or(self.start_note.as_deref()),
+        });
+        if let Some(notice) = &self.notice
+            && self.shown.is_none()
+        {
+            vm.header.status = format!("{notice} {} {}", view_model::SEPARATOR, vm.header.status);
+        }
+        vm
     }
 
     fn start(&mut self) -> Vec<Effect> {
@@ -352,9 +398,12 @@ impl App {
                 }
                 "survey"
             }
-            Effect::InspectLaunch { id, .. }
-            | Effect::Launch { id, .. }
-            | Effect::Reopen { id, .. } => {
+            Effect::InspectLaunch { id, .. } => {
+                self.launch_not_queued(id, reason.clone());
+                "launch request"
+            }
+            Effect::Launch { id, .. } | Effect::Reopen { id, .. } => {
+                self.in_flight_launches.remove(&id);
                 self.launch_not_queued(id, reason.clone());
                 "launch request"
             }
@@ -406,10 +455,27 @@ impl App {
                 return self.copy_finished(item, Err(format!("not queued: {reason}")));
             }
             Effect::StoreCache { .. } => "save cache",
-            Effect::CheckJobs => "check Jobs",
-            Effect::RecordJobOutcome { .. } => "record Job outcome",
-            Effect::FocusJobWindow { .. } => "focus Kitty window",
-            Effect::SendJobText { .. } => "send text to Kitty window",
+            Effect::CheckJobs => {
+                self.recheck_jobs_after_survey = false;
+                self.pending_outcome_checks.clear();
+                "check Jobs"
+            }
+            Effect::RecordJobOutcome { session, outcome } => {
+                if let Some(key) = JobKey::parse_selector(&session)
+                    && self.recorded_outcomes.get(&key) == Some(&outcome.kind)
+                {
+                    self.recorded_outcomes.remove(&key);
+                }
+                "record Job outcome"
+            }
+            Effect::FocusJobWindow { .. } => {
+                self.store_notice(format!("Could not queue Kitty window focus: {reason}"));
+                "focus Kitty window"
+            }
+            Effect::SendJobText { .. } => {
+                self.store_notice(format!("Could not queue Kitty window text: {reason}"));
+                "send text to Kitty window"
+            }
             Effect::Quit => "quit",
             Effect::Log(_) => "log",
         };
@@ -444,6 +510,7 @@ impl App {
         let id = SurveyId(self.next_survey);
         self.next_survey += 1;
         self.running = Some(id);
+        self.pending_outcome_checks.clear();
         let mut effects = vec![Effect::log(
             LogLevel::Info,
             format!("survey {} started for {}", id.0, request.target),
@@ -477,6 +544,7 @@ impl App {
     }
 
     fn key(&mut self, key: Key) -> Vec<Effect> {
+        self.notice = None;
         // The launch sheet claims every key.
         if let Some(OverlayState::Launch(_)) = &self.overlay
             && let Some(OverlayState::Launch(sheet)) = self.overlay.take()
@@ -844,6 +912,7 @@ impl App {
     /// Shows `shown`, deciding its Work Items as of `now`, keeping the selection.
     fn show(&mut self, shown: CachedObservation, now: Timestamp) {
         self.shown = Some(shown);
+        self.pending_outcome_checks.clear();
         self.decide_shown(now);
     }
 
@@ -940,11 +1009,13 @@ impl App {
     /// for the selected Work Item's Live Job, if it has one.
     pub(super) fn focus_live_job(&mut self) -> Vec<Effect> {
         let Some(item) = self.selected.as_ref() else {
+            self.notice = Some("No Work Item selected to focus".to_owned());
             return Vec::new();
         };
         let Some(check) =
             crate::handoff::live::most_telling(&self.job_checks, item).filter(|c| c.is_live())
         else {
+            self.notice = Some("No Live Job to focus for the selected Work Item".to_owned());
             return Vec::new();
         };
         vec![Effect::FocusJobWindow {
@@ -953,10 +1024,16 @@ impl App {
         }]
     }
 
-    fn notice_received(&mut self, message: String) -> Vec<Effect> {
+    fn store_notice(&mut self, message: String) {
         if let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut() {
-            sheet.notice = Some(message.clone());
+            sheet.notice = Some(message);
+        } else {
+            self.notice = Some(message);
         }
+    }
+
+    fn notice_received(&mut self, message: String) -> Vec<Effect> {
+        self.store_notice(message.clone());
         vec![Effect::log(LogLevel::Warn, message)]
     }
 
@@ -992,6 +1069,105 @@ impl App {
 }
 
 impl App {
+    /// Whether `self.shown` is a current, live survey result suitable for
+    /// inferring Job outcomes (not cached, not failed, and no survey in flight).
+    fn can_infer_outcomes(&self) -> bool {
+        self.shown.is_some()
+            && self.now.is_some()
+            && !self.from_cache
+            && !self.awaiting_cache
+            && self.running.is_none()
+            && self.linear_running.is_none()
+            && self.member_states_running.is_none()
+            && self.failure.is_none()
+    }
+
+    /// Once a survey round settles, rechecks Jobs if an earlier check arrived
+    /// while the survey was still running.
+    fn finish_job_outcome_check(&mut self) -> Vec<Effect> {
+        if !self.recheck_jobs_after_survey {
+            return Vec::new();
+        }
+        if self.running.is_some()
+            || self.linear_running.is_some()
+            || self.member_states_running.is_some()
+            || self.awaiting_cache
+        {
+            return Vec::new();
+        }
+        self.recheck_jobs_after_survey = false;
+        if self.can_infer_outcomes() {
+            vec![Effect::CheckJobs]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn track_in_flight_launches(&mut self, effects: &[Effect]) {
+        for effect in effects {
+            match effect {
+                Effect::Launch { id, plan } => {
+                    self.in_flight_launches.insert(
+                        *id,
+                        InFlightLaunch::Launch {
+                            subject: plan.subject(),
+                            worktree: plan.worktree.clone(),
+                            session: plan.session.clone(),
+                        },
+                    );
+                }
+                Effect::Reopen { id, plan } => {
+                    self.in_flight_launches
+                        .insert(*id, InFlightLaunch::Reopen(JobKey::of(&plan.job)));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_launch_finished(&mut self, id: LaunchId, report: Box<LaunchReport>) -> Vec<Effect> {
+        let in_flight = self.in_flight_launches.remove(&id);
+        let failed_outcome = match (&report.outcome, in_flight) {
+            (LaunchOutcome::Failed { step, error }, Some(launch)) => {
+                let recorded_at = self.now.or(match &launch {
+                    InFlightLaunch::Reopen(key) => Some(key.launched_at),
+                    InFlightLaunch::Launch { .. } => None,
+                });
+                recorded_at.map(|now| {
+                    let key = match launch {
+                        InFlightLaunch::Reopen(key) => key,
+                        InFlightLaunch::Launch {
+                            subject,
+                            worktree,
+                            session,
+                        } => JobKey {
+                            subject: subject.folded(),
+                            worktree,
+                            launched_at: now,
+                            session,
+                        },
+                    };
+                    let outcome = JobOutcome {
+                        kind: JobOutcomeKind::Failed,
+                        recorded_at: now,
+                        detail: Some(format!("could not {step}: {error}")),
+                    };
+                    (key, outcome)
+                })
+            }
+            _ => None,
+        };
+        let mut effects = self.launch_finished(id, report);
+        if let Some((key, outcome)) = failed_outcome {
+            self.recorded_outcomes.insert(key.clone(), outcome.kind);
+            effects.push(Effect::RecordJobOutcome {
+                session: key.to_selector(),
+                outcome,
+            });
+        }
+        effects
+    }
+
     /// The Jobs' worktrees were checked: the list and detail mark them. On an
     /// error the earlier checks stay (and `c` refuses until the records read).
     fn jobs_checked(&mut self, outcome: Result<Box<JobsCheck>, String>) -> Vec<Effect> {
@@ -1001,7 +1177,7 @@ impl App {
                 let unknown = check
                     .checks
                     .iter()
-                    .filter(|c| matches!(c.state, crate::handoff::WorktreeState::Unknown(_)))
+                    .filter(|c| matches!(c.state, WorktreeState::Unknown(_)))
                     .count();
                 let log = Effect::log(
                     LogLevel::Info,
@@ -1012,20 +1188,75 @@ impl App {
                     ),
                 );
                 let mut effects = vec![log];
-                if let (Some(shown), Some(now)) = (&self.shown, self.now) {
-                    for (session, outcome) in
-                        crate::handoff::live::infer_outcomes(&check.checks, &shown.observation, now)
-                    {
-                        effects.push(Effect::RecordJobOutcome { session, outcome });
+                if !self.can_infer_outcomes() {
+                    // Defer outcome inference while a survey is in flight (or
+                    // only cached/failed facts are shown) so stale facts never
+                    // persist a terminal outcome.
+                    let has_open_job = check.checks.iter().any(|c| {
+                        let key = JobKey::of(&c.job);
+                        let persisted_terminal =
+                            c.job.outcome.as_ref().is_some_and(|o| o.kind.is_terminal());
+                        let emitted_terminal = self
+                            .recorded_outcomes
+                            .get(&key)
+                            .is_some_and(|k| k.is_terminal());
+                        !persisted_terminal && !emitted_terminal
+                    });
+                    if has_open_job {
+                        self.recheck_jobs_after_survey = true;
+                    }
+                    self.pending_outcome_checks.clear();
+                } else if let (Some(shown), Some(now)) = (&self.shown, self.now) {
+                    let inferred = crate::handoff::live::infer_outcomes(
+                        &check.checks,
+                        &shown.observation,
+                        self.policies.legacy_marker_prefixes(),
+                        now,
+                    );
+                    let previous_pending = std::mem::take(&mut self.pending_outcome_checks);
+                    let mut needs_recheck = false;
+                    for (key, outcome) in inferred {
+                        if let Some(prev) = self.recorded_outcomes.get(&key)
+                            && (prev.is_terminal() || *prev == outcome.kind)
+                        {
+                            continue;
+                        }
+                        if outcome.kind.is_terminal() {
+                            // Revalidate missing worktrees with a second fresh
+                            // check before persisting a permanent outcome, so a
+                            // restored worktree is never marked abandoned.
+                            if previous_pending.get(&key) == Some(&outcome.kind) {
+                                self.recorded_outcomes.insert(key.clone(), outcome.kind);
+                                effects.push(Effect::RecordJobOutcome {
+                                    session: key.to_selector(),
+                                    outcome,
+                                });
+                            } else {
+                                self.pending_outcome_checks.insert(key, outcome.kind);
+                                needs_recheck = true;
+                            }
+                        } else {
+                            self.recorded_outcomes.insert(key.clone(), outcome.kind);
+                            effects.push(Effect::RecordJobOutcome {
+                                session: key.to_selector(),
+                                outcome,
+                            });
+                        }
+                    }
+                    if needs_recheck {
+                        effects.push(Effect::CheckJobs);
                     }
                 }
                 self.job_checks = check.checks;
                 effects
             }
-            Err(error) => vec![Effect::log(
-                LogLevel::Warn,
-                format!("could not check the Jobs: {error}"),
-            )],
+            Err(error) => {
+                self.pending_outcome_checks.clear();
+                vec![Effect::log(
+                    LogLevel::Warn,
+                    format!("could not check the Jobs: {error}"),
+                )]
+            }
         }
     }
 }
