@@ -128,18 +128,25 @@ fn launch_hints(sheet: &Sheet) -> Vec<KeyHint> {
         SheetState::ChooseRepo => repo.into_iter().chain([hint("esc", "cancel")]).collect(),
         SheetState::Writing { .. } => Vec::new(),
         SheetState::Stopped { .. } => vec![hint("esc", "close")],
-        SheetState::LiveJob { .. } if sheet.launch_refused.is_some() => {
-            [hint("o", "open existing")]
-                .into_iter()
-                .chain(switch)
-                .chain([hint("esc", "cancel")])
-                .collect()
-        }
-        SheetState::LiveJob { .. } => [hint("o", "open existing"), hint("f", "start fresh")]
-            .into_iter()
-            .chain(switch)
-            .chain([hint("esc", "cancel")])
-            .collect(),
+        SheetState::LiveJob { .. } if sheet.launch_refused.is_some() => [
+            hint("o", "open existing"),
+            hint("w", "focus"),
+            hint("s", "steer"),
+        ]
+        .into_iter()
+        .chain(switch)
+        .chain([hint("esc", "cancel")])
+        .collect(),
+        SheetState::LiveJob { .. } => [
+            hint("o", "open existing"),
+            hint("w", "focus"),
+            hint("s", "steer"),
+            hint("f", "start fresh"),
+        ]
+        .into_iter()
+        .chain(switch)
+        .chain([hint("esc", "cancel")])
+        .collect(),
         SheetState::JobUnknown { .. } => [hint("f", "start fresh")]
             .into_iter()
             .chain(switch)

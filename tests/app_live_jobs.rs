@@ -336,7 +336,13 @@ fn c_on_a_live_job_asks_open_existing_or_start_fresh_and_launches_nothing_by_its
     assert_eq!(field(&asked, "SESSION").0, SESSION_7);
     assert_eq!(
         hints(&harness.view),
-        ["o open existing", "f start fresh", "esc cancel"]
+        [
+            "o open existing",
+            "w focus",
+            "s steer",
+            "f start fresh",
+            "esc cancel"
+        ]
     );
 
     // Enter is not an answer: nothing launches.
@@ -726,7 +732,10 @@ fn a_live_job_stays_reopenable_while_its_pr_has_no_next_step() {
     );
     assert_eq!(field(&asked, "SESSION").0, SESSION_7);
     // A fresh launch needs a Next Step, so `f` is not offered, and the sheet says why.
-    assert_eq!(hints(&harness.view), ["o open existing", "esc cancel"]);
+    assert_eq!(
+        hints(&harness.view),
+        ["o open existing", "w focus", "s steer", "esc cancel"]
+    );
     assert!(
         messages(&asked)
             .contains("Starting fresh isn't possible: this Work Item has no Next Step to hand off"),
@@ -2180,10 +2189,16 @@ fn steer_live_job_from_live_job_sheet_emits_send_job_text_and_delivers_text() {
         "LiveJob sheet should advertise `s` steer: {}",
         messages(&asked)
     );
-    // Existing footer hints stay intact (`o`, `f`, `esc`).
+    // Footer hints advertise open, focus, steer, start fresh, and cancel.
     assert_eq!(
         hints(&harness.view),
-        ["o open existing", "f start fresh", "esc cancel"]
+        [
+            "o open existing",
+            "w focus",
+            "s steer",
+            "f start fresh",
+            "esc cancel"
+        ]
     );
 
     // 1. Pressing `s` opens the steering prompt editor; `Esc` cancels without sending.

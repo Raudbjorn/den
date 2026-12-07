@@ -550,3 +550,19 @@ fn slash_filter_narrows_the_list_and_esc_restores_the_full_scope() {
     assert_eq!(harness.view.header.filter, "");
     assert_eq!(references(&harness).len(), 3);
 }
+
+#[test]
+fn slash_enters_filter_even_when_the_sidebar_has_focus() {
+    let mut harness = started(two_owners());
+    harness.key(Key::Tab);
+    assert!(harness.view.sidebar.focused);
+
+    harness.key(Key::Char('/'));
+    assert!(harness.view.header.filter_active);
+    assert!(!harness.view.sidebar.focused);
+    for ch in "fork".chars() {
+        harness.key(Key::Char(ch));
+    }
+    assert_eq!(harness.view.header.filter, "fork");
+    assert_eq!(references(&harness), ["octo/fork#3"]);
+}

@@ -48,8 +48,8 @@ impl ScopeState {
             return Outcome::Unhandled;
         }
         match (key, self.focus) {
-            // Quit, refresh and command palette work whichever pane has focus.
-            (Key::Char('q' | 'r' | ':' | '?') | Key::Interrupt, _) => Outcome::Unhandled,
+            // Quit, refresh, filter and command palette work whichever pane has focus.
+            (Key::Char('q' | 'r' | ':' | '?' | '/') | Key::Interrupt, _) => Outcome::Unhandled,
             (Key::Tab, Focus::List) => {
                 self.focus = Focus::Sidebar;
                 if !entries.iter().any(|e| e.same(&self.cursor)) {
