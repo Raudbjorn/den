@@ -1343,7 +1343,9 @@ fn parse_ls_json_and_find_self_window_for_pid_fail_closed_on_stale_id()
                 id: 20,
                 title: "claude job".to_owned(),
                 is_focused: false,
-                cwd: Some(PathBuf::from("/home/me/dev/app/.claude/worktrees/feature-7")),
+                cwd: Some(PathBuf::from(
+                    "/home/me/dev/app/.claude/worktrees/feature-7"
+                )),
                 foreground_cmdlines: vec![vec![
                     "claude".to_owned(),
                     "-n".to_owned(),
@@ -1453,7 +1455,10 @@ esac
     assert!(ctrl.send_text("20 or state:focused", "injection").is_err());
 
     let log = std::fs::read_to_string(&log_file)?;
-    assert!(log.contains("@ --to unix:/tmp/fake.sock focus-window --match id:20"), "{log}");
+    assert!(
+        log.contains("@ --to unix:/tmp/fake.sock focus-window --match id:20"),
+        "{log}"
+    );
     assert!(
         log.contains(
             "@ --to unix:/tmp/fake.sock send-text --match id:20 --bracketed-paste enable --stdin"
@@ -1461,10 +1466,25 @@ esac
         "{log}"
     );
     assert!(log.contains("STDIN:continue please"), "{log}");
-    assert!(log.contains("@ --to unix:/tmp/fake.sock close-window --match id:20"), "{log}");
-    assert!(!log.contains("id:999"), "stale id must never be sent to kitty: {log}");
-    assert!(!log.contains("must-not-send"), "stale id must never send text: {log}");
-    assert!(!log.contains("must-not-hit-self"), "self window must never receive text: {log}");
-    assert!(!log.contains("id:10"), "self window must never be mutated: {log}");
+    assert!(
+        log.contains("@ --to unix:/tmp/fake.sock close-window --match id:20"),
+        "{log}"
+    );
+    assert!(
+        !log.contains("id:999"),
+        "stale id must never be sent to kitty: {log}"
+    );
+    assert!(
+        !log.contains("must-not-send"),
+        "stale id must never send text: {log}"
+    );
+    assert!(
+        !log.contains("must-not-hit-self"),
+        "self window must never receive text: {log}"
+    );
+    assert!(
+        !log.contains("id:10"),
+        "self window must never be mutated: {log}"
+    );
     Ok(())
 }

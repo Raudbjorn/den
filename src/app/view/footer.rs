@@ -34,10 +34,7 @@ pub fn build(state: &State<'_>) -> Footer {
     }
     if state.scope.focus == Focus::Filter {
         return Footer {
-            hints: vec![
-                hint(&ENTER_KEY.to_string(), "keep"),
-                hint("esc", "clear"),
-            ],
+            hints: vec![hint(&ENTER_KEY.to_string(), "keep"), hint("esc", "clear")],
         };
     }
     let mut hints = Vec::new();

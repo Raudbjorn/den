@@ -365,7 +365,10 @@ pub fn infer_outcomes(
             continue;
         }
         let outcome = match (&check.job.subject, &check.state) {
-            (JobSubject::GitHub(WorkItemId::PullRequest { repo, number }), WorktreeState::Present) => {
+            (
+                JobSubject::GitHub(WorkItemId::PullRequest { repo, number }),
+                WorktreeState::Present,
+            ) => {
                 if check.activity != Some(SessionActivity::Idle) {
                     None
                 } else {
@@ -395,7 +398,10 @@ pub fn infer_outcomes(
                     })
                 }
             }
-            (JobSubject::GitHub(WorkItemId::PullRequest { repo, number }), WorktreeState::Missing) => {
+            (
+                JobSubject::GitHub(WorkItemId::PullRequest { repo, number }),
+                WorktreeState::Missing,
+            ) => {
                 if !observation
                     .coverage
                     .read_completely(repo, SourceKind::PullRequests)

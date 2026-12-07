@@ -942,8 +942,8 @@ impl App {
         let Some(item) = self.selected.as_ref() else {
             return Vec::new();
         };
-        let Some(check) = crate::handoff::live::most_telling(&self.job_checks, item)
-            .filter(|c| c.is_live())
+        let Some(check) =
+            crate::handoff::live::most_telling(&self.job_checks, item).filter(|c| c.is_live())
         else {
             return Vec::new();
         };
@@ -1013,11 +1013,9 @@ impl App {
                 );
                 let mut effects = vec![log];
                 if let (Some(shown), Some(now)) = (&self.shown, self.now) {
-                    for (session, outcome) in crate::handoff::live::infer_outcomes(
-                        &check.checks,
-                        &shown.observation,
-                        now,
-                    ) {
+                    for (session, outcome) in
+                        crate::handoff::live::infer_outcomes(&check.checks, &shown.observation, now)
+                    {
                         effects.push(Effect::RecordJobOutcome { session, outcome });
                     }
                 }

@@ -74,10 +74,7 @@ pub enum Effect {
     /// Focus the open Kitty window matching a Live Job; answered by
     /// `Event::Notice` when no window matches or Kitty remote control is
     /// unavailable.
-    FocusJobWindow {
-        session: String,
-        worktree: PathBuf,
-    },
+    FocusJobWindow { session: String, worktree: PathBuf },
     /// Send `text` to the open Kitty window matching a Live Job via bracketed
     /// paste; answered by `Event::Notice` when no window matches or Kitty
     /// remote control is unavailable.

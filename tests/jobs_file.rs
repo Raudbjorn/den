@@ -17,8 +17,8 @@ use den::{
     domain::{LinearIssueId, NextStep, RepoId, WorkItemId, facts::PullRequestRef},
     handoff::PermissionMode,
     jobs::{
-        FileJobStore, JOBS_FILE, JOBS_FORMAT, JobOutcome, JobOutcomeKind, JobRecord,
-        JobStoreError, JobSubject, LandedMember, LandingGroupSubject, MAX_JOBS_BYTES,
+        FileJobStore, JOBS_FILE, JOBS_FORMAT, JobOutcome, JobOutcomeKind, JobRecord, JobStoreError,
+        JobSubject, LandedMember, LandingGroupSubject, MAX_JOBS_BYTES,
     },
     ports::JobStore,
 };

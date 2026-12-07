@@ -1297,7 +1297,13 @@ fn infer_outcomes_handles_missing_unknown_merged_closed_needs_human_and_coverage
         .pull_request(
             pr("octo/app", 7)
                 .author(ME)
-                .review_body(101, "reviewer", ReviewVerdict::Commented, support::build::NOW, true)
+                .review_body(
+                    101,
+                    "reviewer",
+                    ReviewVerdict::Commented,
+                    support::build::NOW,
+                    true,
+                )
                 .comment(
                     201,
                     ME,
@@ -1308,7 +1314,13 @@ fn infer_outcomes_handles_missing_unknown_merged_closed_needs_human_and_coverage
         // PR 8: still open (no merge evidence).
         .pull_request(pr("octo/app", 8).author(ME).changes_requested())
         // PR 9: absent from open PRs, observed merged via member_states.
-        .member_state("octo/app", 9, PullRequestState::Merged { merged_at: Some(ts) })
+        .member_state(
+            "octo/app",
+            9,
+            PullRequestState::Merged {
+                merged_at: Some(ts),
+            },
+        )
         // PR 10: absent from open PRs, no merge evidence -> closed.
         .build();
 
@@ -1418,9 +1430,7 @@ fn jobs_checked_with_observation_emits_record_job_outcome_and_persists_it() {
     let recorded_effects: Vec<(&str, JobOutcomeKind)> = harness.effects[before..]
         .iter()
         .filter_map(|e| match e {
-            Effect::RecordJobOutcome { session, outcome } => {
-                Some((session.as_str(), outcome.kind))
-            }
+            Effect::RecordJobOutcome { session, outcome } => Some((session.as_str(), outcome.kind)),
             _ => None,
         })
         .collect();

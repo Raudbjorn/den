@@ -124,8 +124,7 @@ pub fn lines(sheet: &LaunchSheet, width: usize, rows: usize, glyphs: glyphs::Gly
         .prompt
         .as_ref()
         .map(|p| {
-            let scrolled =
-                input_lines("PROMPT", p, width, prompt_cap, sheet.prompt_scroll, glyphs);
+            let scrolled = input_lines("PROMPT", p, width, prompt_cap, sheet.prompt_scroll, glyphs);
             if p.editing {
                 take(&scrolled, prompt_cap, &mut left, width, glyphs)
             } else {

@@ -484,8 +484,7 @@ fn run(args: &[String]) -> Result<(), DenError> {
         jobs: Arc::new(FileJobStore::in_state_dir(&paths.state_dir)),
         upstreams: Arc::new(upstream_store),
         clock: Arc::new(SystemClock),
-        terminal_control: KittyControl::from_env()
-            .map(|c| Arc::new(c) as Arc<dyn TerminalControl>),
+        terminal_control: KittyControl::from_env().map(|c| Arc::new(c) as Arc<dyn TerminalControl>),
     };
     match mode {
         Mode::Interactive(arg) => {

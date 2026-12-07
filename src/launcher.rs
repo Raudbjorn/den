@@ -259,10 +259,7 @@ pub fn parse_ls_entries(raw: &str) -> Result<Vec<KittyLsWindow>, LaunchError> {
                     .get("is_focused")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let is_self = win
-                    .get("is_self")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let is_self = win.get("is_self").and_then(Value::as_bool).unwrap_or(false);
                 let den_home = win
                     .get("user_vars")
                     .and_then(Value::as_object)
@@ -331,8 +328,9 @@ pub fn find_self_window_for_pid(
     env_win_id: Option<u64>,
     self_pid: u32,
 ) -> Option<&KittyLsWindow> {
-    let hosts_self =
-        |w: &KittyLsWindow| self_pid > 0 && (w.pid == self_pid || w.foreground_pids.contains(&self_pid));
+    let hosts_self = |w: &KittyLsWindow| {
+        self_pid > 0 && (w.pid == self_pid || w.foreground_pids.contains(&self_pid))
+    };
     if let Some(id) = env_win_id
         && let Some(w) = windows.iter().find(|w| w.window.id == id)
     {
@@ -464,8 +462,8 @@ impl KittyControl {
             operation: operation.to_owned(),
             detail,
         };
-        let output =
-            process::run_invocation(&invocation, stdin, timeout).map_err(|e| error(e.to_string()))?;
+        let output = process::run_invocation(&invocation, stdin, timeout)
+            .map_err(|e| error(e.to_string()))?;
         if output.status.success() {
             Ok(output)
         } else {
@@ -499,7 +497,10 @@ impl KittyControl {
         let win_num = parse_window_id(win_id, operation)?;
         let entries = self.list_ls_entries().map_err(|e| LaunchError {
             operation: operation.to_owned(),
-            detail: format!("could not verify kitty window {win_id} exists: {}", e.detail),
+            detail: format!(
+                "could not verify kitty window {win_id} exists: {}",
+                e.detail
+            ),
         })?;
         if !entries.iter().any(|e| e.window.id == win_num) {
             return Err(LaunchError {

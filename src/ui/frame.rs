@@ -399,11 +399,14 @@ fn draw_palette(
             rows.push((label, glyphs.fit(&item.label, width), style));
         }
     }
-    let items = rows.into_iter().take(max_lines).map(|(label, line_text, style)| {
-        let mut ctx = text::line_context(&line_text, style);
-        ctx.set("label", label);
-        ctx
-    });
+    let items = rows
+        .into_iter()
+        .take(max_lines)
+        .map(|(label, line_text, style)| {
+            let mut ctx = text::line_context(&line_text, style);
+            ctx.set("label", label);
+            ctx
+        });
     let mut ctx = TemplateContext::default();
     ctx.set("sheet_label", "C O M M A N D   P A L E T T E")
         .set("lines", TemplateValue::List(items.collect()));
