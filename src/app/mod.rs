@@ -465,6 +465,7 @@ impl App {
                 "focus Kitty window"
             }
             Effect::SendJobText { id, text, .. } => {
+                let mut notice = format!("Could not queue Kitty window text: {reason}");
                 if let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut()
                     && matches!(sheet.state, launch::SheetState::LiveJob { .. })
                     && sheet
@@ -473,12 +474,9 @@ impl App {
                         .is_some_and(|(pending_id, _)| *pending_id == id)
                 {
                     sheet.pending_steering = None;
-                    if !sheet.editing {
-                        sheet.prompt = editor::PromptEditor::new(&text);
-                        sheet.prompt_scroll = 0;
-                    }
+                    restore_steering_draft(sheet, &text, &mut notice);
                 }
-                self.store_notice(format!("Could not queue Kitty window text: {reason}"));
+                self.store_notice(notice);
                 "send text to Kitty window"
             }
             Effect::Quit => "quit",
@@ -1062,16 +1060,15 @@ impl App {
         let Some(message) = error else {
             return Vec::new();
         };
+        let mut notice = message.clone();
         if pre_delivery
             && let Some(draft) = matched_draft
             && let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut()
             && matches!(sheet.state, launch::SheetState::LiveJob { .. })
-            && !sheet.editing
         {
-            sheet.prompt = editor::PromptEditor::new(&draft);
-            sheet.prompt_scroll = 0;
+            restore_steering_draft(sheet, &draft, &mut notice);
         }
-        self.store_notice(message.clone());
+        self.store_notice(notice);
         vec![Effect::log(LogLevel::Warn, message)]
     }
 
@@ -1188,13 +1185,13 @@ impl App {
                     // persist a terminal outcome.
                     let has_open_job = check.checks.iter().any(|c| {
                         let key = JobKey::of(&c.job);
-                        let persisted_terminal =
-                            c.job.outcome.as_ref().is_some_and(|o| o.kind.is_terminal());
-                        let emitted_terminal = self
+                        let persisted_final =
+                            c.job.outcome.as_ref().is_some_and(|o| o.kind.is_final());
+                        let emitted_final = self
                             .recorded_outcomes
                             .get(&key)
-                            .is_some_and(|k| k.is_terminal());
-                        !persisted_terminal && !emitted_terminal
+                            .is_some_and(|k| k.is_final());
+                        !persisted_final && !emitted_final
                     });
                     if has_open_job {
                         self.recheck_jobs_after_survey = true;
@@ -1211,13 +1208,13 @@ impl App {
                     let mut needs_recheck = false;
                     for (key, outcome) in inferred {
                         if let Some(prev) = self.recorded_outcomes.get(&key)
-                            && (prev.is_terminal() || *prev == outcome.kind)
+                            && !prev.can_transition_to(outcome.kind)
                         {
                             continue;
                         }
-                        if outcome.kind.is_terminal() {
+                        if outcome.kind.is_ended() {
                             // Revalidate missing worktrees with a second fresh
-                            // check before persisting a permanent outcome, so a
+                            // check before persisting an ended outcome, so a
                             // restored worktree is never marked abandoned.
                             if previous_pending.get(&key) == Some(&outcome.kind) {
                                 self.recorded_outcomes.insert(key.clone(), outcome.kind);
@@ -1698,4 +1695,16 @@ fn matches_filter(decision: &Decision, query: &str) -> bool {
     .to_lowercase();
     q.split_whitespace()
         .all(|tok| haystack.contains(&tok.to_lowercase()))
+}
+
+/// Restores an unsent pre-delivery steering `draft` into `sheet.prompt` when
+/// the user isn't editing or has an empty editor; otherwise keeps their active
+/// typing untouched and preserves the unsent text in `notice`.
+fn restore_steering_draft(sheet: &mut launch::Sheet, draft: &str, notice: &mut String) {
+    if !sheet.editing || sheet.prompt.text().is_empty() {
+        sheet.prompt = editor::PromptEditor::new(draft);
+        sheet.prompt_scroll = 0;
+    } else {
+        notice.push_str(&format!(" (unsent: {draft})"));
+    }
 }

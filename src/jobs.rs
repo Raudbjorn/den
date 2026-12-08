@@ -234,11 +234,27 @@ pub enum JobOutcomeKind {
 }
 
 impl JobOutcomeKind {
-    /// Whether this outcome is final and cannot be replaced by a later
-    /// observation. [`Self::NeedsHuman`] is an attention state that can later
-    /// transition to a terminal outcome once the Job ends.
-    pub fn is_terminal(self) -> bool {
+    /// Whether the Job has ended and is no longer treated as a Live Job.
+    pub fn is_ended(self) -> bool {
         !matches!(self, Self::NeedsHuman)
+    }
+
+    /// Whether this outcome is irreversible and cannot be replaced by any later
+    /// observation. [`Self::NeedsHuman`] is an attention state on an active Job;
+    /// [`Self::Abandoned`] marks a Job whose worktree vanished while open and
+    /// can still be reconciled to [`Self::Merged`] or [`Self::Closed`] once a
+    /// later survey observes the PR's final state.
+    pub fn is_final(self) -> bool {
+        matches!(self, Self::Merged | Self::Closed | Self::Failed)
+    }
+
+    /// Whether a Job carrying `self` may update its recorded outcome to `next`.
+    pub fn can_transition_to(self, next: Self) -> bool {
+        match self {
+            Self::NeedsHuman => next.is_ended(),
+            Self::Abandoned => matches!(next, Self::Merged | Self::Closed),
+            Self::Merged | Self::Closed | Self::Failed => false,
+        }
     }
 }
 
@@ -296,7 +312,7 @@ impl JobKey {
 fn can_update_outcome(existing: Option<&JobOutcome>, next: &JobOutcome) -> bool {
     match existing {
         None => true,
-        Some(current) => !current.kind.is_terminal() && current.kind != next.kind,
+        Some(current) => current.kind.can_transition_to(next.kind),
     }
 }
 
@@ -306,8 +322,9 @@ fn can_update_outcome(existing: Option<&JobOutcome>, next: &JobOutcome) -> bool 
 /// or a bare session name. A bare session name is accepted only when every
 /// matching record belongs to the same `(subject, worktree)`; when two
 /// different repos or worktrees share a session name, den refuses to guess
-/// (ADR-0013). Terminal outcomes are immutable once set, while
-/// [`JobOutcomeKind::NeedsHuman`] may transition to a terminal outcome.
+/// (ADR-0013). Final outcomes (`Merged`, `Closed`, `Failed`) are immutable once
+/// set; `NeedsHuman` may transition to any ended outcome, and `Abandoned` may
+/// be reconciled to `Merged` or `Closed`.
 pub fn apply_outcome(jobs: &mut [JobRecord], selector: &str, outcome: &JobOutcome) -> bool {
     let target = if let Some(key) = JobKey::parse_selector(selector) {
         jobs.iter_mut()

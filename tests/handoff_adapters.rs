@@ -1617,7 +1617,9 @@ fn find_job_window_prefers_session_match_over_unrelated_cwd_window() {
     );
 
     // A matching Claude `--resume=<session>` window with absent cwd beats an
-    // unrelated shell in the worktree root for both focus and steer.
+    // unrelated shell in the worktree root for focus, but steering refuses any
+    // window whose `cwd` cannot confirm the exact worktree (preventing
+    // cross-owner misrouting between e.g. alice/app#7 and bob/app#7).
     assert_eq!(
         find_job_window(
             &[unrelated_shell.clone(), job_no_cwd.clone()],
@@ -1634,7 +1636,33 @@ fn find_job_window_prefers_session_match_over_unrelated_cwd_window() {
             &wt
         )
         .map(|w| w.id),
-        Some(33)
+        None
+    );
+
+    // Cross-owner same-named session: alice/app#7 and bob/app#7 both use
+    // `app-pr7-address-review`. When only a `cwd: None` window or bob's
+    // worktree is open, steering alice's worktree MUST fail closed.
+    let alice_wt = PathBuf::from("/home/me/dev/alice/app/.claude/worktrees/feature-7");
+    let bob_wt = PathBuf::from("/home/me/dev/bob/app/.claude/worktrees/feature-7");
+    let bob_job_window = KittyWindow {
+        id: 77,
+        title: "claude".to_owned(),
+        is_focused: false,
+        cwd: Some(bob_wt),
+        foreground_cmdlines: vec![vec![
+            "claude".to_owned(),
+            "-n".to_owned(),
+            "app-pr7-address-review".to_owned(),
+        ]],
+    };
+    assert_eq!(
+        find_job_window_for_steer(
+            &[job_no_cwd.clone(), bob_job_window],
+            "app-pr7-address-review",
+            &alice_wt,
+        )
+        .map(|w| w.id),
+        None
     );
 
     // When both a cwd=None match and a cwd=worktree match exist, prefer cwd=worktree.
@@ -1642,7 +1670,6 @@ fn find_job_window_prefers_session_match_over_unrelated_cwd_window() {
         find_job_window(&[job_no_cwd, job_in_wt], "app-pr7-address-review", &wt).map(|w| w.id),
         Some(22)
     );
-
     // Never match a same-named session whose cwd is a DIFFERENT worktree/repo.
     assert_eq!(
         find_job_window(
@@ -2198,7 +2225,7 @@ fn kitty_launcher_uses_remote_launch_when_listen_on_set_and_detach_when_unset()
 
     let path_val = temp.path().as_os_str().to_os_string();
 
-    // 1. KITTY_LISTEN_ON set -> uses `kitty @ --to <socket> launch --type=os-window --hold --cwd <dir> -- ...`.
+    // 1. KITTY_LISTEN_ON set -> uses `kitty @ --to <socket> launch --type=os-window --hold --copy-env --cwd <dir> -- ...`.
     let remote_env = LaunchEnvironment::from_env(|name| match name {
         "KITTY_WINDOW_ID" => Some("10".into()),
         "KITTY_LISTEN_ON" => Some("unix:/tmp/den-kitty.sock".into()),
@@ -2224,6 +2251,7 @@ fn kitty_launcher_uses_remote_launch_when_listen_on_set_and_detach_when_unset()
             "launch",
             "--type=os-window",
             "--hold",
+            "--copy-env",
             "--cwd",
             "/home/me/dev/app/.claude/worktrees/feature-7",
             "--",

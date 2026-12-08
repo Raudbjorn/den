@@ -454,50 +454,38 @@ fn foreground_identity_preserved(before: &KittyWindow, after: &KittyWindow) -> b
     }
 }
 
-fn find_job_window_matching<'a>(
-    windows: &'a [KittyWindow],
-    session: &str,
-    worktree: &Path,
-    allow_cwd_fallback: bool,
-) -> Option<&'a KittyWindow> {
-    let matches_cwd = |w: &KittyWindow| w.cwd.as_deref() == Some(worktree);
-    let matches_session = |w: &KittyWindow| window_matches_session(w, session);
-    windows
-        .iter()
-        .find(|w| matches_session(w) && matches_cwd(w))
-        .or_else(|| {
-            windows
-                .iter()
-                .find(|w| matches_session(w) && w.cwd.is_none())
-        })
-        .or_else(|| {
-            allow_cwd_fallback
-                .then(|| windows.iter().find(|w| matches_cwd(w)))
-                .flatten()
-        })
-}
-
 /// Finds the Kitty window matching a Job for focusing: prefers a Claude
-/// foreground process naming `session` in `worktree` (or with absent `cwd`),
-/// never matches a window whose `cwd` is a different path, and falls back to a
-/// `cwd == worktree` window only when no window matches the session.
+/// foreground process naming `session` in `worktree`, then one naming
+/// `session` with absent `cwd`, never matches a window whose `cwd` is a
+/// different path, and falls back to a `cwd == worktree` window only when no
+/// window matches the session.
 pub fn find_job_window<'a>(
     windows: &'a [KittyWindow],
     session: &str,
     worktree: &Path,
 ) -> Option<&'a KittyWindow> {
-    find_job_window_matching(windows, session, worktree, true)
+    find_job_window_for_steer(windows, session, worktree)
+        .or_else(|| {
+            windows
+                .iter()
+                .find(|w| window_matches_session(w, session) && w.cwd.is_none())
+        })
+        .or_else(|| windows.iter().find(|w| w.cwd.as_deref() == Some(worktree)))
 }
 
-/// Finds the Kitty window matching a Job for steering (`send-text`): requires a
-/// verified Claude session match in `worktree` (or with absent `cwd`) and never
-/// falls back to an unrelated shell matched only by `cwd`.
+/// Finds the Kitty window matching a Job for steering (`send-text`): requires
+/// both a verified Claude session match and a matching `worktree` `cwd`, so
+/// same-named sessions across owners cannot steer the wrong window when `cwd`
+/// metadata is absent, and never falls back to an unrelated shell matched only
+/// by `cwd`.
 pub fn find_job_window_for_steer<'a>(
     windows: &'a [KittyWindow],
     session: &str,
     worktree: &Path,
 ) -> Option<&'a KittyWindow> {
-    find_job_window_matching(windows, session, worktree, false)
+    windows
+        .iter()
+        .find(|w| window_matches_session(w, session) && w.cwd.as_deref() == Some(worktree))
 }
 
 /// Why [`KittyControl::try_from_lookup`] could not build a controller.

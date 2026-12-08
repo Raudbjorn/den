@@ -72,7 +72,8 @@ pub fn draw(
 /// `size`, matching the viewport caps used by [`draw`] / [`lines`].
 pub fn scroll_bounds(sheet: &LaunchSheet, size: crate::layout::TerminalSize) -> (usize, usize) {
     let area = super::frame::launch_sheet_area(Rect::new(0, 0, size.cols, size.rows));
-    let width = usize::from(area.width.saturating_sub(PADDING_COLS + LABEL_COLS)).max(1);
+    let plate_width = area.width.saturating_sub(2 * super::frame::SUTURE_COLS);
+    let width = usize::from(plate_width.saturating_sub(PADDING_COLS + LABEL_COLS)).max(1);
     let rows = usize::from(area.height.saturating_sub(CHROME_ROWS));
     let glyphs = glyphs::for_profile(raudbjorn_tui::profile::GlyphProfile::Unicode);
     layout_sheet(sheet, width, rows, glyphs).1
@@ -737,5 +738,55 @@ mod tests {
                 "ellipsis must not overwrite editing row ({profile:?}): {last:?}"
             );
         }
+    }
+
+    /// `scroll_bounds` must subtract both vertical sutures (`2 * SUTURE_COLS`)
+    /// matching `frame::draw_launch_sheet`'s plate width, so text that wraps at
+    /// plate width is scrollable even if it would fit 2 columns wider.
+    #[test]
+    fn scroll_bounds_matches_draw_plate_width_with_both_sutures() {
+        let size = crate::layout::TerminalSize {
+            cols: 120,
+            rows: 40,
+        };
+        let sheet_area =
+            super::super::frame::launch_sheet_area(Rect::new(0, 0, size.cols, size.rows));
+        let plate_width = sheet_area
+            .width
+            .saturating_sub(2 * super::super::frame::SUTURE_COLS);
+        let text_width = usize::from(plate_width.saturating_sub(PADDING_COLS + LABEL_COLS)).max(1);
+        let rows = usize::from(sheet_area.height.saturating_sub(CHROME_ROWS));
+        // Each line is 1 cell wider than `text_width` (fits in `text_width + 2`
+        // without suture subtraction, but wraps to 2 rows at `text_width`).
+        let prompt_text = vec!["a".repeat(text_width + 1); PROMPT_MAX_ROWS].join("\n");
+        let sheet = LaunchSheet {
+            label: "LAUNCH".to_owned(),
+            reference: "octo/app #7".to_owned(),
+            title: "A title".to_owned(),
+            next_step: "Review".to_owned(),
+            status: LaunchStatus::Ready,
+            headline: "Ready to launch".to_owned(),
+            fields: Vec::new(),
+            prompt: Some(PromptField {
+                text: prompt_text,
+                cursor: 0,
+                editing: false,
+            }),
+            reviewers: None,
+            linear_writes: Vec::new(),
+            command: None,
+            messages: Vec::new(),
+            prompt_scroll: 0,
+            command_scroll: 0,
+        };
+        let expected = layout_sheet(
+            &sheet,
+            text_width,
+            rows,
+            glyphs::for_profile(GlyphProfile::Unicode),
+        )
+        .1;
+        assert_eq!(expected.0, PROMPT_MAX_ROWS);
+        assert_eq!(scroll_bounds(&sheet, size), expected);
     }
 }

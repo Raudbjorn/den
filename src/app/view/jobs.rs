@@ -41,14 +41,14 @@ pub fn marker(check: &JobCheck) -> Option<JobMarker> {
     if check.is_live() {
         return Some(JobMarker::Live);
     }
-    let terminal = check
+    let ended = check
         .job
         .outcome
         .as_ref()
-        .is_some_and(|o| o.kind.is_terminal());
+        .is_some_and(|o| o.kind.is_ended());
     match &check.state {
         WorktreeState::Missing => Some(JobMarker::Missing),
-        WorktreeState::Unknown(_) if !terminal => Some(JobMarker::Unknown),
+        WorktreeState::Unknown(_) if !ended => Some(JobMarker::Unknown),
         WorktreeState::Present | WorktreeState::Unknown(_) => None,
     }
 }

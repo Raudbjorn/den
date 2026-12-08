@@ -867,3 +867,78 @@ fn same_named_repos_from_different_owners_do_not_cross_update_each_other()
     assert_eq!(after_second_bare[1].outcome, None);
     Ok(())
 }
+
+#[test]
+fn abandoned_outcome_can_reconcile_to_merged_or_closed_but_not_needs_human_or_failed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let store = FileJobStore::in_state_dir(temp.path());
+    let t1: jiff::Timestamp = "2026-11-19T12:30:00Z".parse()?;
+    let t2: jiff::Timestamp = "2026-11-19T13:00:00Z".parse()?;
+    let t3: jiff::Timestamp = "2026-11-19T13:30:00Z".parse()?;
+
+    let rec_merge = store_record();
+    let rec_close = linear_record();
+    store.record(&rec_merge)?;
+    store.record(&rec_close)?;
+    let key_merge = JobKey::of(&rec_merge);
+    let key_close = JobKey::of(&rec_close);
+
+    let abandoned = JobOutcome {
+        kind: JobOutcomeKind::Abandoned,
+        recorded_at: t1,
+        detail: Some("worktree is gone".to_owned()),
+    };
+    assert!(store.update_outcome_for(&key_merge, &abandoned)?);
+    assert!(store.update_outcome_for(&key_close, &abandoned)?);
+
+    // Repeating Abandoned, or transitioning back to NeedsHuman / Failed, is refused.
+    assert!(!store.update_outcome_for(&key_merge, &abandoned)?);
+    assert!(!store.update_outcome_for(
+        &key_merge,
+        &JobOutcome {
+            kind: JobOutcomeKind::NeedsHuman,
+            recorded_at: t2,
+            detail: None,
+        },
+    )?);
+    assert!(!store.update_outcome_for(
+        &key_merge,
+        &JobOutcome {
+            kind: JobOutcomeKind::Failed,
+            recorded_at: t2,
+            detail: None,
+        },
+    )?);
+
+    // Reconciling Abandoned -> Merged and Abandoned -> Closed succeeds.
+    let merged = JobOutcome {
+        kind: JobOutcomeKind::Merged,
+        recorded_at: t2,
+        detail: Some("pull request observed merged".to_owned()),
+    };
+    let closed = JobOutcome {
+        kind: JobOutcomeKind::Closed,
+        recorded_at: t2,
+        detail: Some("pull request observed closed".to_owned()),
+    };
+    assert!(store.update_outcome_for(&key_merge, &merged)?);
+    assert!(store.update_outcome_for(&key_close, &closed)?);
+    let loaded = store.load()?;
+    assert_eq!(loaded[0].outcome, Some(merged.clone()));
+    assert_eq!(loaded[1].outcome, Some(closed.clone()));
+
+    // Once reconciled to Merged or Closed, final outcomes remain immutable.
+    assert!(!store.update_outcome_for(
+        &key_merge,
+        &JobOutcome {
+            kind: JobOutcomeKind::Closed,
+            recorded_at: t3,
+            detail: None,
+        },
+    )?);
+    assert!(!store.update_outcome_for(&key_close, &abandoned)?);
+    assert_eq!(store.load()?[0].outcome, Some(merged));
+    assert_eq!(store.load()?[1].outcome, Some(closed));
+    Ok(())
+}

@@ -173,6 +173,8 @@ fn is_pre_delivery_send_error(detail: &str) -> bool {
         || detail.contains("is no longer open")
         || detail.contains("refusing to target")
         || detail.contains("is no longer running Claude session")
+        || detail.contains("was not found on PATH")
+        || detail.contains("could not be started:")
 }
 
 fn resolve_job_window<'a>(

@@ -92,11 +92,7 @@ pub struct JobCheck {
 impl JobCheck {
     pub fn is_live(&self) -> bool {
         self.state == WorktreeState::Present
-            && !self
-                .job
-                .outcome
-                .as_ref()
-                .is_some_and(|o| o.kind.is_terminal())
+            && !self.job.outcome.as_ref().is_some_and(|o| o.kind.is_ended())
     }
 }
 
@@ -142,9 +138,7 @@ pub fn classify(
         (PathState::Unknown(error), _) => {
             return unknown(format!("den can't inspect the folder: {error}"));
         }
-        // Nothing on disk: whatever git says, there is nothing to reopen or lose.
-        (PathState::Missing, Err(_)) => return WorktreeState::Missing,
-        (PathState::Exists { .. }, Err(error)) => {
+        (_, Err(error)) => {
             return unknown(format!(
                 "git couldn't list the Main Clone's worktrees: {error}"
             ));
@@ -229,14 +223,18 @@ pub fn activity(session: &str, sessions: &Result<BTreeSet<String>, String>) -> S
 /// when `budget` runs out are unknown. When any Job is Live, the user's
 /// processes are read once to tell each Live Job running or idle.
 pub fn check_jobs(jobs: &[JobRecord], workspace: &dyn Workspace, budget: Duration) -> JobsCheck {
-    let latest = latest(jobs);
-    let not_checked = latest.len().saturating_sub(MAX_JOBS_CHECKED);
+    let mut indexed: Vec<(usize, &JobRecord)> = latest(jobs).into_iter().enumerate().collect();
+    let not_checked = indexed.len().saturating_sub(MAX_JOBS_CHECKED);
+    // Prioritize unresolved Jobs (`None` or `NeedsHuman`) ahead of ended
+    // history before applying `MAX_JOBS_CHECKED` and the time budget so ended
+    // history never evicts active Live Jobs.
+    indexed.sort_by_key(|(_, job)| job.outcome.as_ref().is_some_and(|o| o.kind.is_ended()));
     let started = Instant::now();
     let mut listings: BTreeMap<PathBuf, Result<Vec<RegisteredWorktree>, String>> = BTreeMap::new();
-    let checks = latest
+    let mut checked: Vec<(usize, JobCheck)> = indexed
         .into_iter()
         .take(MAX_JOBS_CHECKED)
-        .map(|job| {
+        .map(|(orig_idx, job)| {
             let state = if started.elapsed() > budget {
                 WorktreeState::Unknown(format!(
                     "not checked: den's check of Job worktrees ran out of its {}s",
@@ -251,13 +249,18 @@ pub fn check_jobs(jobs: &[JobRecord], workspace: &dyn Workspace, budget: Duratio
                 });
                 classify(job, &path, registered)
             };
-            JobCheck {
-                job: job.clone(),
-                state,
-                activity: None,
-            }
+            (
+                orig_idx,
+                JobCheck {
+                    job: job.clone(),
+                    state,
+                    activity: None,
+                },
+            )
         })
-        .collect::<Vec<_>>();
+        .collect();
+    checked.sort_by_key(|(orig_idx, _)| *orig_idx);
+    let checks: Vec<JobCheck> = checked.into_iter().map(|(_, check)| check).collect();
     let checks = with_activity(checks, workspace, started, budget);
     JobsCheck {
         checks,
@@ -303,7 +306,7 @@ pub fn most_telling<'a>(checks: &'a [JobCheck], item: &WorkItemId) -> Option<&'a
         .or_else(|| {
             mine().find(|c| {
                 matches!(c.state, WorktreeState::Unknown(_))
-                    && !c.job.outcome.as_ref().is_some_and(|o| o.kind.is_terminal())
+                    && !c.job.outcome.as_ref().is_some_and(|o| o.kind.is_ended())
             })
         })
         .or_else(|| mine().next())
@@ -396,8 +399,9 @@ fn linear_assigned_complete(observation: &Observation, owner: &str) -> bool {
 
 /// Infers terminal or human-attention Job outcomes strictly from observed
 /// facts and coverage (ADR-0013). Never guesses on unknown worktree state or
-/// incomplete coverage, skips Jobs that already carry a terminal outcome, and
-/// allows [`JobOutcomeKind::NeedsHuman`] to transition to a terminal outcome.
+/// incomplete coverage, skips Jobs that already carry a final outcome, allows
+/// [`JobOutcomeKind::NeedsHuman`] to transition to an ended outcome, and allows
+/// [`JobOutcomeKind::Abandoned`] to be reconciled to `Merged` or `Closed`.
 pub fn infer_outcomes(
     checks: &[JobCheck],
     observation: &Observation,
@@ -410,7 +414,7 @@ pub fn infer_outcomes(
             .job
             .outcome
             .as_ref()
-            .is_some_and(|o| o.kind.is_terminal())
+            .is_some_and(|o| o.kind.is_final())
             || matches!(check.state, WorktreeState::Unknown(_))
         {
             continue;
@@ -425,6 +429,8 @@ pub fn infer_outcomes(
                         .coverage
                         .read_completely(repo, SourceKind::PullRequests)
                     || !source_not_incomplete(observation, repo, SourceKind::PullRequestDetails)
+                    || observed_pr_state(observation, repo, *number)
+                        == Some(ObservedPrState::Merged)
                 {
                     None
                 } else {
@@ -580,7 +586,11 @@ pub fn infer_outcomes(
             (_, WorktreeState::Present | WorktreeState::Unknown(_)) => None,
         };
         if let Some(outcome) = outcome
-            && check.job.outcome.as_ref().map(|o| o.kind) != Some(outcome.kind)
+            && check
+                .job
+                .outcome
+                .as_ref()
+                .is_none_or(|current| current.kind.can_transition_to(outcome.kind))
         {
             outcomes.push((JobKey::of(&check.job), outcome));
         }

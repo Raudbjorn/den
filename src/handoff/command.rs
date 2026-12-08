@@ -217,6 +217,7 @@ pub fn kitty_remote_launch_invocation(socket: &str, window: &WindowCommand) -> I
             "launch",
             "--type=os-window",
             "--hold",
+            "--copy-env",
             "--cwd",
         ])
         .arg(window.directory.clone())

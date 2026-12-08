@@ -3119,3 +3119,367 @@ fn infer_outcomes_prefers_explicit_merged_state_over_earlier_open_pr_listing() {
         ]
     );
 }
+
+#[test]
+fn failed_worktree_list_on_missing_folder_is_unknown_and_never_persists_abandoned() {
+    let harness = harness_with(|h| {
+        // PR 8's folder is absent on disk, AND `git worktree list` fails.
+        h.jobs.holding(job(8));
+        h.workspace.fail("worktree-list", "git timed out after 30s");
+    });
+    assert_eq!(marker(&harness.view, 8), Some(JobMarker::Unknown));
+    assert_eq!(
+        harness
+            .jobs
+            .records()
+            .iter()
+            .find(|r| r.session == "app-pr8-address-review")
+            .and_then(|r| r.outcome.as_ref()),
+        None,
+        "failed git worktree list must not persist Abandoned"
+    );
+}
+
+#[test]
+fn timed_out_open_window_does_not_record_terminal_failed_outcome() {
+    let mut harness = harness_with(|h| {
+        h.launcher
+            .fail_window("`kitty` did not finish within 15s and was stopped");
+    });
+    select(&mut harness, 8);
+    press(&mut harness, Key::Char('c'));
+    press(&mut harness, Key::Enter);
+    assert_eq!(sheet(&harness).status, LaunchStatus::Failed);
+    assert!(
+        harness.jobs.records().is_empty(),
+        "ambiguous OpenWindow timeout must not record a terminal Failed outcome: {:?}",
+        harness.jobs.records()
+    );
+}
+
+#[test]
+fn abandoned_job_is_not_live_and_reconciles_to_merged_on_later_survey() {
+    let mut harness = harness_with(|h| {
+        // PR 8's worktree is gone while PR 8 is still open -> marked Abandoned.
+        h.jobs.holding(job(8));
+    });
+    assert_eq!(
+        harness
+            .jobs
+            .records()
+            .iter()
+            .find(|r| r.session == "app-pr8-address-review")
+            .and_then(|r| r.outcome.as_ref())
+            .map(|o| o.kind),
+        Some(JobOutcomeKind::Abandoned)
+    );
+    // Even if a worktree were present, an Abandoned Job is NOT treated as Live.
+    let abandoned_present = JobCheck {
+        job: harness.jobs.records()[0].clone(),
+        state: WorktreeState::Present,
+        activity: Some(SessionActivity::Idle),
+    };
+    assert!(!abandoned_present.is_live());
+    assert_ne!(marker(&harness.view, 8), Some(JobMarker::Live));
+
+    // On a subsequent survey where PR 8 is observed merged, Abandoned reconciles to Merged.
+    harness.answer(Ok(ObservationBuilder::new()
+        .owner("octo")
+        .repo("octo/app")
+        .pull_request(pr("octo/app", 7).author(ME).changes_requested())
+        .issue(issue("octo/app", 1).linked(
+            LinkKind::ClosingReference,
+            "octo/app",
+            8,
+            LinkedPrState::Merged,
+        ))
+        .build()));
+    press(&mut harness, Key::Char('r'));
+    assert_eq!(
+        harness
+            .jobs
+            .records()
+            .iter()
+            .find(|r| r.session == "app-pr8-address-review")
+            .and_then(|r| r.outcome.as_ref())
+            .map(|o| o.kind),
+        Some(JobOutcomeKind::Merged)
+    );
+}
+
+#[test]
+fn check_jobs_prioritizes_unresolved_jobs_ahead_of_ended_history_under_200_cap()
+-> Result<(), Box<dyn std::error::Error>> {
+    use den::handoff::live::{MAX_JOBS_CHECKED, check_jobs};
+    let base: jiff::Timestamp = "2026-11-19T12:00:00Z".parse()?;
+    let harness = harness_with(|h| {
+        worktree_in_use(h, 7);
+        worktree_in_use(h, 8);
+    });
+
+    // Two older unresolved Jobs (None and NeedsHuman), plus MAX_JOBS_CHECKED
+    // newer ended historical records across distinct worktrees.
+    let mut active_open = job(7);
+    active_open.launched_at = base;
+    let mut active_needs_human = job(8);
+    active_needs_human.launched_at = base.checked_add(jiff::SignedDuration::from_secs(1))?;
+    active_needs_human.outcome = Some(JobOutcome {
+        kind: JobOutcomeKind::NeedsHuman,
+        recorded_at: base,
+        detail: None,
+    });
+
+    let mut records = vec![active_open.clone(), active_needs_human.clone()];
+    for i in 0..MAX_JOBS_CHECKED {
+        let n = 100 + i as u64;
+        let ts = base.checked_add(jiff::SignedDuration::from_secs(10 + i as i64))?;
+        let kind = match i % 4 {
+            0 => JobOutcomeKind::Merged,
+            1 => JobOutcomeKind::Closed,
+            2 => JobOutcomeKind::Failed,
+            _ => JobOutcomeKind::Abandoned,
+        };
+        let mut rec = job(n);
+        rec.launched_at = ts;
+        rec.outcome = Some(JobOutcome {
+            kind,
+            recorded_at: ts,
+            detail: None,
+        });
+        records.push(rec);
+    }
+
+    let checked = check_jobs(
+        &records,
+        harness.workspace.as_ref(),
+        std::time::Duration::from_secs(10),
+    );
+    assert_eq!(checked.checks.len(), MAX_JOBS_CHECKED);
+    assert_eq!(checked.not_checked, 2);
+    assert!(
+        checked
+            .checks
+            .iter()
+            .any(|c| c.job.session == active_open.session && c.is_live()),
+        "unresolved open Live Job must not be evicted by ended history"
+    );
+    assert!(
+        checked
+            .checks
+            .iter()
+            .any(|c| c.job.session == active_needs_human.session && c.is_live()),
+        "unresolved NeedsHuman Live Job must not be evicted by ended history"
+    );
+    Ok(())
+}
+
+#[test]
+fn infer_outcomes_suppresses_needs_human_when_pr_is_observed_merged() {
+    let ts = now();
+    // PR 7 appears in `pull_requests` with a NeedsDecision point AND later in
+    // the same survey is observed Merged in `member_states`.
+    let obs = ObservationBuilder::new()
+        .owner("octo")
+        .repo("octo/app")
+        .pull_request(
+            pr("octo/app", 7)
+                .author(ME)
+                .review_body(
+                    101,
+                    "reviewer",
+                    ReviewVerdict::Commented,
+                    support::build::NOW,
+                    true,
+                )
+                .comment(
+                    201,
+                    ME,
+                    support::build::NOW,
+                    "<!-- den:point 101.1 needs-decision -->\nPick A or B?",
+                ),
+        )
+        .member_state(
+            "octo/app",
+            7,
+            PullRequestState::Merged {
+                merged_at: Some(ts),
+            },
+        )
+        .build();
+    let checks = vec![JobCheck {
+        job: job(7),
+        state: WorktreeState::Present,
+        activity: Some(SessionActivity::Idle),
+    }];
+    assert!(
+        infer_outcomes(&checks, &obs, &[], ts).is_empty(),
+        "NeedsHuman must be suppressed when PR is already observed Merged"
+    );
+}
+
+#[test]
+fn steering_classifies_kitty_spawn_errors_as_pre_delivery_but_keeps_timeout_post_delivery() {
+    struct StaticSendErrorControl(&'static str);
+    impl TerminalControl for StaticSendErrorControl {
+        fn list_windows(&self) -> Result<Vec<KittyWindow>, LaunchError> {
+            Ok(vec![KittyWindow {
+                id: 42,
+                title: "claude".to_owned(),
+                is_focused: false,
+                cwd: Some(worktree(7).into()),
+                foreground_cmdlines: vec![vec![
+                    "claude".to_owned(),
+                    "-n".to_owned(),
+                    SESSION_7.to_owned(),
+                ]],
+            }])
+        }
+        fn focus_window(&self, _win_id: &str) -> Result<(), LaunchError> {
+            Ok(())
+        }
+        fn get_window_text(&self, _win_id: &str) -> Result<String, LaunchError> {
+            Ok(String::new())
+        }
+        fn send_text(
+            &self,
+            win_id: &str,
+            _expected_session: &str,
+            _text: &str,
+        ) -> Result<(), LaunchError> {
+            Err(LaunchError {
+                operation: format!("send text to kitty window {win_id}"),
+                detail: self.0.to_owned(),
+            })
+        }
+        fn close_window(&self, _win_id: &str) -> Result<(), LaunchError> {
+            Ok(())
+        }
+    }
+
+    let run = |detail: &'static str| {
+        let test_ports = Ports {
+            terminal_control: Some(Arc::new(StaticSendErrorControl(detail))),
+            ..ports(Arc::new(FakeGitHub::default()), now())
+        };
+        perform(
+            &Effect::SendJobText {
+                id: SteeringId(50),
+                session: SESSION_7.to_owned(),
+                worktree: worktree(7).into(),
+                text: "keep draft".to_owned(),
+            },
+            &test_ports,
+        )
+    };
+
+    for spawn_err in [
+        "`/usr/bin/kitty` was not found on PATH",
+        "`/usr/bin/kitty` could not be started: Permission denied (os error 13)",
+    ] {
+        let events = run(spawn_err);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::SteeringFinished {
+                    pre_delivery: true,
+                    error: Some(_),
+                    ..
+                }]
+            ),
+            "{spawn_err}: {events:?}"
+        );
+    }
+
+    for ambiguous_or_post in [
+        "`/usr/bin/kitty` did not finish within 5s and was stopped",
+        "text was delivered; submit result is unknown (`kitty` could not be started: Permission denied)",
+    ] {
+        let events = run(ambiguous_or_post);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::SteeringFinished {
+                    pre_delivery: false,
+                    error: Some(_),
+                    ..
+                }]
+            ),
+            "{ambiguous_or_post}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn pre_delivery_steering_failure_while_editing_restores_into_empty_editor_or_preserves_typing() {
+    let mut harness = harness_with(|h| live_job(h, 7));
+    select(&mut harness, 7);
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::LiveJob);
+
+    // 1. Submit steering A, then immediately open an empty editor with `s`.
+    press(&mut harness, Key::Char('s'));
+    for ch in "first steering".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    let effects_a = harness.key(Key::Enter);
+    let id_a = effects_a
+        .iter()
+        .find_map(|e| match e {
+            Effect::SendJobText { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("SendJobText A");
+    press(&mut harness, Key::Char('s'));
+    assert_eq!(
+        sheet(&harness)
+            .prompt
+            .as_ref()
+            .map(|p| (p.text.as_str(), p.editing)),
+        Some(("", true))
+    );
+    // Pre-delivery failure restores "first steering" directly into the empty editor.
+    harness.send(Event::SteeringFinished {
+        id: id_a,
+        error: Some("No open Kitty window found for Job".to_owned()),
+        pre_delivery: true,
+    });
+    assert_eq!(
+        sheet(&harness)
+            .prompt
+            .as_ref()
+            .map(|p| (p.text.as_str(), p.editing)),
+        Some(("first steering", true))
+    );
+
+    // 2. Submit again, open `s`, and start typing new text before failure returns.
+    let effects_b = harness.key(Key::Enter);
+    let id_b = effects_b
+        .iter()
+        .find_map(|e| match e {
+            Effect::SendJobText { id, .. } => Some(*id),
+            _ => None,
+        })
+        .expect("SendJobText B");
+    press(&mut harness, Key::Char('s'));
+    for ch in "new draft".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    harness.send(Event::SteeringFinished {
+        id: id_b,
+        error: Some("No open Kitty window found for Job".to_owned()),
+        pre_delivery: true,
+    });
+    // Active typing is NOT overwritten, and the failed draft is preserved in the notice.
+    assert_eq!(
+        sheet(&harness)
+            .prompt
+            .as_ref()
+            .map(|p| (p.text.as_str(), p.editing)),
+        Some(("new draft", true))
+    );
+    assert!(
+        messages(sheet(&harness)).contains("unsent: first steering"),
+        "failed text should be preserved in notice: {}",
+        messages(sheet(&harness))
+    );
+}

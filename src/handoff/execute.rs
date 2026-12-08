@@ -77,14 +77,7 @@ pub fn execute(
     let mut done = Vec::new();
     let outcome = run(plan, workspace, launcher, jobs, now, &mut done);
     if let LaunchOutcome::Failed { step, error } = &outcome
-        && matches!(
-            step,
-            LaunchStep::Clone
-                | LaunchStep::Fetch
-                | LaunchStep::AddWorktree
-                | LaunchStep::OpenWindow
-                | LaunchStep::CopyCommand
-        )
+        && should_record_failed_launch(*step, error)
     {
         let failed_job = JobRecord {
             subject: plan.subject(),
@@ -111,6 +104,30 @@ pub fn execute(
         }
     }
     LaunchReport { done, outcome }
+}
+
+/// Whether a failed launch step definitively did not start a Job and should be
+/// recorded as [`JobOutcomeKind::Failed`]. A timed-out or wait-failed
+/// [`LaunchStep::OpenWindow`] is ambiguous (Kitty may still have opened the
+/// window), so den refuses to mark it terminally failed.
+fn should_record_failed_launch(step: LaunchStep, error: &str) -> bool {
+    match step {
+        LaunchStep::Clone
+        | LaunchStep::Fetch
+        | LaunchStep::AddWorktree
+        | LaunchStep::CopyCommand => true,
+        LaunchStep::OpenWindow => !is_uncertain_open_window_error(error),
+        LaunchStep::Verify | LaunchStep::RecordJob => false,
+    }
+}
+
+fn is_uncertain_open_window_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("did not finish within")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("output pipes open")
+        || (lower.contains("waiting for `") && lower.contains("` failed:"))
 }
 
 fn run(
