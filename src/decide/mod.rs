@@ -121,6 +121,10 @@ pub struct Decision {
     /// the set is exact, and for every Work Item without suggested reviewers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_reviewers_unread: Option<String>,
+    /// Whether any observed Review Point on this Pull Request has
+    /// [`PointState::NeedsDecision`](points::PointState::NeedsDecision).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_needs_decision: bool,
 }
 
 /// Why a PR that would Merge has no Next Step (spec 0002: "would Merge" is
@@ -201,6 +205,7 @@ impl Decision {
             landing: Landing::default(),
             start_order: None,
             suggested_reviewers_unread: None,
+            has_needs_decision: false,
         }
     }
 }

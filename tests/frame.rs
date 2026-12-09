@@ -1183,3 +1183,254 @@ fn the_detail_draws_review_points_and_the_key_bar_offers_m() {
         }
     }
 }
+
+#[test]
+fn launch_sheet_raised_viewports_scroll_and_render_cleanly_at_80_by_24() {
+    use den::app::view_model::{LaunchSheet, LaunchStatus, Overlay, PromptField};
+    use den::ui::launch::{COMMAND_MAX_ROWS, PROMPT_MAX_ROWS};
+
+    assert_eq!(PROMPT_MAX_ROWS, 12);
+    assert_eq!(COMMAND_MAX_ROWS, 8);
+
+    let prompt_lines: Vec<String> = (1..=16).map(|n| format!("prompt-line-{n:02}")).collect();
+    let command_words: Vec<String> = (1..=14)
+        .map(|n| format!("cmdword-{n:02}-{}", "x".repeat(48)))
+        .collect();
+    let mut view = surveyed_harness(MINIMUM_SIZE).view;
+    view.overlay = Some(Overlay::LaunchSheet(Box::new(LaunchSheet {
+        label: "L A U N C H   J O B".to_owned(),
+        reference: "octo/one#1".to_owned(),
+        title: "Long prompt and command".to_owned(),
+        next_step: "Address review".to_owned(),
+        status: LaunchStatus::Ready,
+        headline: "Ready".to_owned(),
+        fields: Vec::new(),
+        reviewers: None,
+        prompt: Some(PromptField {
+            text: prompt_lines.join("\n"),
+            cursor: 0,
+            editing: false,
+        }),
+        linear_writes: Vec::new(),
+        command: Some(command_words.join(" ")),
+        messages: Vec::new(),
+        prompt_scroll: 0,
+        command_scroll: 0,
+    })));
+
+    for (cols, rows) in [MINIMUM_SIZE, DESIGN_SIZE] {
+        for glyphs in [GlyphProfile::Unicode, GlyphProfile::Ascii] {
+            let theme_res = Theme::new(TerminalProfile::new(ColorProfile::Mono, glyphs));
+            assert!(theme_res.is_ok(), "{:?}", theme_res.as_ref().err());
+            let Ok(theme) = theme_res else { return };
+            let buf_res = frame::render(&theme, &view, cols, rows);
+            assert!(buf_res.is_ok(), "{buf_res:?}");
+            let Ok(buffer) = buf_res else { return };
+            let text = frame::buffer_text(&buffer);
+            assert!(
+                text.contains("prompt-line-01"),
+                "{cols}x{rows} {glyphs:?}\n{text}"
+            );
+            assert!(text.contains("[+"), "{cols}x{rows} {glyphs:?}\n{text}");
+            if glyphs == GlyphProfile::Ascii {
+                assert!(!text.contains('?'), "{cols}x{rows}\n{text}");
+            }
+        }
+    }
+
+    // Scrolling advances the prompt viewport cleanly.
+    if let Some(Overlay::LaunchSheet(sheet)) = &mut view.overlay {
+        sheet.prompt_scroll = 4;
+    }
+    let theme_res = Theme::new(TerminalProfile::new(
+        ColorProfile::Mono,
+        GlyphProfile::Ascii,
+    ));
+    assert!(theme_res.is_ok(), "{:?}", theme_res.as_ref().err());
+    let Ok(theme) = theme_res else { return };
+    let buf_res = frame::render(&theme, &view, DESIGN_SIZE.0, DESIGN_SIZE.1);
+    assert!(buf_res.is_ok(), "{buf_res:?}");
+    let Ok(buffer) = buf_res else { return };
+    let scrolled = frame::buffer_text(&buffer);
+    assert!(scrolled.contains("prompt-line-05"), "{scrolled}");
+    assert!(scrolled.contains("prompt-line-16"), "{scrolled}");
+    assert!(!scrolled.contains("prompt-line-01"), "{scrolled}");
+}
+
+#[test]
+fn header_renders_active_filter_and_palette_overlay_renders_in_unicode_and_ascii() {
+    let mut harness = surveyed_harness(MINIMUM_SIZE);
+    harness.key(Key::Char('/'));
+    for ch in "fix".chars() {
+        harness.key(Key::Char(ch));
+    }
+    for glyphs in [GlyphProfile::Unicode, GlyphProfile::Ascii] {
+        let theme_res = Theme::new(TerminalProfile::new(ColorProfile::Mono, glyphs));
+        assert!(theme_res.is_ok(), "{:?}", theme_res.as_ref().err());
+        let Ok(theme) = theme_res else { return };
+        let buf_res = frame::render(&theme, &harness.view, MINIMUM_SIZE.0, MINIMUM_SIZE.1);
+        assert!(buf_res.is_ok(), "{buf_res:?}");
+        let Ok(buffer) = buf_res else { return };
+        let text = frame::buffer_text(&buffer);
+        assert!(text.contains("/fix"), "{glyphs:?}\n{text}");
+        if glyphs == GlyphProfile::Ascii {
+            assert!(!text.contains('?'), "{text}");
+        }
+    }
+
+    harness.key(Key::Esc);
+    harness.key(Key::Char(':'));
+    for glyphs in [GlyphProfile::Unicode, GlyphProfile::Ascii] {
+        let theme_res = Theme::new(TerminalProfile::new(ColorProfile::Mono, glyphs));
+        assert!(theme_res.is_ok(), "{:?}", theme_res.as_ref().err());
+        let Ok(theme) = theme_res else { return };
+        let buf_res = frame::render(&theme, &harness.view, MINIMUM_SIZE.0, MINIMUM_SIZE.1);
+        assert!(buf_res.is_ok(), "{buf_res:?}");
+        let Ok(buffer) = buf_res else { return };
+        let text = frame::buffer_text(&buffer);
+        assert!(
+            text.contains("C O M M A N D   P A L E T T E"),
+            "{glyphs:?}\n{text}"
+        );
+        assert!(text.contains("Launch Job"), "{glyphs:?}\n{text}");
+        if glyphs == GlyphProfile::Ascii {
+            assert!(!text.contains('?'), "{text}");
+        }
+    }
+}
+
+#[test]
+fn launch_sheet_reserves_target_base_and_worktree_fields_at_80_by_24() {
+    use den::app::view_model::{LaunchSheet, LaunchStatus, Overlay, PromptField, SheetField, Tone};
+
+    let prompt_lines: Vec<String> = (1..=16).map(|n| format!("prompt-line-{n:02}")).collect();
+    let command_words: Vec<String> = (1..=14)
+        .map(|n| format!("cmdword-{n:02}-{}", "x".repeat(48)))
+        .collect();
+    let mut view = surveyed_harness(MINIMUM_SIZE).view;
+    view.overlay = Some(Overlay::LaunchSheet(Box::new(LaunchSheet {
+        label: "L A U N C H   J O B".to_owned(),
+        reference: "octo/one#1".to_owned(),
+        title: "Long prompt and command with fields".to_owned(),
+        next_step: "Address review".to_owned(),
+        status: LaunchStatus::Ready,
+        headline: "Ready".to_owned(),
+        fields: vec![
+            SheetField {
+                label: "TARGET".to_owned(),
+                value: "upstream → upstream-org/app".to_owned(),
+                note: Some("the Upstream of octo/app".to_owned()),
+                tone: Tone::Upstream,
+            },
+            SheetField {
+                label: "MAIN CLONE".to_owned(),
+                value: "/home/me/dev/app".to_owned(),
+                note: Some("existing clone".to_owned()),
+                tone: Tone::Good,
+            },
+            SheetField {
+                label: "REMOTE".to_owned(),
+                value: "upstream → https://github.com/upstream-org/app".to_owned(),
+                note: Some("its URL is the target Repo".to_owned()),
+                tone: Tone::Good,
+            },
+            SheetField {
+                label: "BASE".to_owned(),
+                value: "upstream/main @ 2222222".to_owned(),
+                note: None,
+                tone: Tone::Plain,
+            },
+            SheetField {
+                label: "BRANCH".to_owned(),
+                value: "feature-7".to_owned(),
+                note: Some("new, tracking upstream/feature-7".to_owned()),
+                tone: Tone::Plain,
+            },
+            SheetField {
+                label: "WORKTREE".to_owned(),
+                value: "/home/me/dev/app/.claude/worktrees/feature-7".to_owned(),
+                note: Some("free".to_owned()),
+                tone: Tone::Good,
+            },
+            SheetField {
+                label: "SESSION".to_owned(),
+                value: "den-octo-app-pr-7".to_owned(),
+                note: None,
+                tone: Tone::Plain,
+            },
+            SheetField {
+                label: "OPENS".to_owned(),
+                value: "new kitty window".to_owned(),
+                note: None,
+                tone: Tone::Plain,
+            },
+        ],
+        reviewers: None,
+        prompt: Some(PromptField {
+            text: prompt_lines.join("\n"),
+            cursor: 0,
+            editing: false,
+        }),
+        linear_writes: Vec::new(),
+        command: Some(command_words.join(" ")),
+        messages: Vec::new(),
+        prompt_scroll: 0,
+        command_scroll: 0,
+    })));
+
+    for glyphs in [GlyphProfile::Unicode, GlyphProfile::Ascii] {
+        let theme_res = Theme::new(TerminalProfile::new(ColorProfile::Mono, glyphs));
+        assert!(theme_res.is_ok(), "{:?}", theme_res.as_ref().err());
+        let Ok(theme) = theme_res else { return };
+        let buf_res = frame::render(&theme, &view, MINIMUM_SIZE.0, MINIMUM_SIZE.1);
+        assert!(buf_res.is_ok(), "{buf_res:?}");
+        let Ok(buffer) = buf_res else { return };
+        let text = frame::buffer_text(&buffer);
+        for expected in [
+            "TARGET",
+            "upstream-org/app",
+            "BASE",
+            "upstream/main @ 2222222",
+            "WORKTREE",
+            "/home/me/dev/app/.claude/worktrees/feature-7",
+            "PROMPT",
+            "prompt-line-01",
+            "COMMAND",
+            "cmdword-01",
+            "[+",
+        ] {
+            assert!(
+                text.contains(expected),
+                "80x24 {glyphs:?}: missing {expected:?}\n{text}"
+            );
+        }
+        if glyphs == GlyphProfile::Ascii {
+            assert!(!text.contains('?'), "80x24 ascii\n{text}");
+        }
+    }
+
+    // At the design size, the expanded viewports and field notes both fit.
+    let theme_res = Theme::new(TerminalProfile::new(
+        ColorProfile::Mono,
+        GlyphProfile::Ascii,
+    ));
+    assert!(theme_res.is_ok(), "{:?}", theme_res.as_ref().err());
+    let Ok(theme) = theme_res else { return };
+    let buf_res = frame::render(&theme, &view, DESIGN_SIZE.0, DESIGN_SIZE.1);
+    assert!(buf_res.is_ok(), "{buf_res:?}");
+    let Ok(buffer) = buf_res else { return };
+    let large = frame::buffer_text(&buffer);
+    for expected in [
+        "TARGET",
+        "BASE",
+        "WORKTREE",
+        "free",
+        "prompt-line-12",
+        "cmdword-08",
+    ] {
+        assert!(
+            large.contains(expected),
+            "160x45: missing {expected:?}\n{large}"
+        );
+    }
+}

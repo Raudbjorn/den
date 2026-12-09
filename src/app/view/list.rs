@@ -53,7 +53,7 @@ fn row(state: &State<'_>, decision: &Decision) -> Row {
         dimmed: decision.waiting_on == WaitingOn::SomeoneElse,
         incomplete: decision.coverage.iter().any(|c| !c.state.is_complete()),
         age: format::age(state.now, decision.item.updated_at),
-        job: live::most_telling(state.job_checks, id).map(|c| jobs::marker(&c.state)),
+        job: live::most_telling(state.job_checks, id).and_then(jobs::marker),
         job_activity: live::most_telling(state.job_checks, id)
             .and_then(|c| c.activity.as_ref())
             .map(jobs::activity),
@@ -102,6 +102,12 @@ fn empty_state(state: &State<'_>) -> EmptyState {
         return EmptyState {
             title: header::failure_text(failure),
             detail: failure.to_string(),
+        };
+    }
+    if !state.filter.trim().is_empty() {
+        return EmptyState {
+            title: format!("No Work Items match \"{}\".", state.filter.trim()),
+            detail: "Press esc to clear the filter.".to_owned(),
         };
     }
     if let Some(narrowed) = scope::empty_in_scope(state) {

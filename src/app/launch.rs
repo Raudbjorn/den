@@ -11,16 +11,17 @@
 //! new target. Elsewhere `u` changes nothing and says why.
 //!
 //! Live Jobs (#14): when the inspection finds a Live Job for the Work Item, the
-//! sheet asks "open existing or start fresh?" (`o` / `f`). Open existing plans
-//! a window resuming the Job's session (`Enter` opens it); start fresh inspects
-//! again for suffixed names and continues as a normal launch. A Job whose
-//! worktree state is unknown is explained; only an explicit `f` launches.
+//! sheet asks "open existing or start fresh?" (`o` / `f`), and also lets the
+//! user focus (`w`) or steer (`s`) the Job's open Kitty window. Open existing
+//! plans a window resuming the Job's session (`Enter` opens it); start fresh
+//! inspects again for suffixed names and continues as a normal launch. A Job
+//! whose worktree state is unknown is explained; only an explicit `f` launches.
 //! A Live Job stays reopenable when a fresh launch is refused (for example,
 //! the PR has no Next Step while its checks run): the sheet then inspects the
-//! Job's own worktree and offers only `o`. `u` works on the question too (a
-//! fork's Upstream target refused, a fresh start on the fork wanted): switching
-//! the target forgets a fresh start, so the question is asked again for it.
-//!
+//! Job's own worktree and offers only `o` (plus `w` / `s` for its window). `u`
+//! works on the question too (a fork's Upstream target refused, a fresh start
+//! on the fork wanted): switching the target forgets a fresh start, so the
+//! question is asked again for it.
 //! Request review (#39): the sheet also lists the reviewers the Job will ask,
 //! starting from the Decision's suggested reviewers. `r` edits them (logins
 //! and `org/team`s, comma- or space-separated); `Enter`, `Esc` or `Tab` stop
@@ -65,7 +66,7 @@
 use super::{
     App, Effect, Key, LogLevel, OverlayState,
     editor::{Edit, PromptEditor},
-    event::LaunchId,
+    event::{LaunchId, SteeringId},
     linear_writes::{self, Next, Shown, Watch, Writes},
 };
 use crate::{
@@ -73,7 +74,7 @@ use crate::{
     domain::{LinearWorkflowPolicy, NextStep, Observation, RepoId, WorkItemId, facts::Reviewer},
     handoff::{
         self, InspectRequest, JobCheck, LaunchOutcome, LaunchPlan, LaunchReport, LaunchSettings,
-        PlanInput, ProjectSettings, Refusal, RefusalReason, ReopenPlan, TargetChoice,
+        LaunchStep, PlanInput, ProjectSettings, Refusal, RefusalReason, ReopenPlan, TargetChoice,
         WorkspaceView, WorktreeState, check_prompt, live, names, reviewers, short_commit, trust,
         workflows::WorkflowDirs,
     },
@@ -136,6 +137,13 @@ pub(super) struct Sheet {
     /// The Claude directories the last inspection read (#41): the sheet
     /// checks whatever prompt it shows, edited or not, against them.
     pub workflows: Option<WorkflowDirs>,
+    /// Scroll offset for the prompt viewport when not editing.
+    pub prompt_scroll: usize,
+    /// Scroll offset for the command viewport.
+    pub command_scroll: usize,
+    /// Most recently sent steering text on a LiveJob sheet, tagged with its
+    /// submission id so only a matching pre-delivery failure restores it.
+    pub pending_steering: Option<(SteeringId, String)>,
 }
 
 /// A Linear Issue's Start or Implement sheet (#38).
@@ -318,6 +326,9 @@ impl App {
                 .then(|| ReviewersField::new(decision)),
             linear,
             workflows: None,
+            prompt_scroll: 0,
+            command_scroll: 0,
+            pending_steering: None,
         };
         let effects = self.inspect_for(&mut sheet, "opened");
         self.overlay = Some(OverlayState::Launch(Box::new(sheet)));
@@ -557,6 +568,39 @@ impl App {
                 && matches!(key, Key::Enter | Key::Esc | Key::Tab)
             {
                 sheet.editing = false;
+                if let SheetState::LiveJob { check, .. } = &sheet.state {
+                    let text = sheet.prompt.text();
+                    sheet.prompt = PromptEditor::default();
+                    sheet.prompt_scroll = 0;
+                    if key == Key::Enter {
+                        let effects = if text.trim().is_empty() {
+                            sheet.notice =
+                                Some("Nothing sent: steering message is empty".to_owned());
+                            Vec::new()
+                        } else {
+                            let id = SteeringId(self.next_steering);
+                            self.next_steering += 1;
+                            sheet.pending_steering = Some((id, text.clone()));
+                            vec![
+                                Effect::log(
+                                    LogLevel::Info,
+                                    format!(
+                                        "launch sheet {} steering {} (session {})",
+                                        sheet.id.0, sheet.item, check.job.session
+                                    ),
+                                ),
+                                Effect::SendJobText {
+                                    id,
+                                    session: check.job.session.clone(),
+                                    worktree: check.job.worktree.clone(),
+                                    text,
+                                },
+                            ]
+                        };
+                        self.overlay = Some(OverlayState::Launch(sheet));
+                        return effects;
+                    }
+                }
             }
             self.overlay = Some(OverlayState::Launch(sheet));
             return Vec::new();
@@ -591,6 +635,23 @@ impl App {
                 // Closed: nothing was or will be done by this sheet any more.
                 return Vec::new();
             }
+            (Key::PageDown, _) => {
+                let (max_prompt, max_command) = self.sheet_scroll_bounds(&sheet);
+                sheet.prompt_scroll = sheet.prompt_scroll.saturating_add(1).min(max_prompt);
+                sheet.command_scroll = sheet.command_scroll.saturating_add(1).min(max_command);
+            }
+            (Key::PageUp, _) => {
+                let (max_prompt, max_command) = self.sheet_scroll_bounds(&sheet);
+                sheet.prompt_scroll = sheet.prompt_scroll.min(max_prompt).saturating_sub(1);
+                sheet.command_scroll = sheet.command_scroll.min(max_command).saturating_sub(1);
+            }
+            (Key::Char('R'), SheetState::Ready { .. }) => {
+                sheet.edited_prompt = None;
+                if let Some(default) = sheet.default_prompt.as_deref() {
+                    sheet.prompt = PromptEditor::new(default);
+                    sheet.prompt_scroll = 0;
+                }
+            }
             (Key::Char('e') | Key::Tab, SheetState::Ready { .. }) => sheet.editing = true,
             (Key::Char('r'), SheetState::Ready { .. }) => match sheet.reviewers.as_mut() {
                 Some(field) => field.editing = true,
@@ -607,13 +668,21 @@ impl App {
                 | SheetState::Inspecting
                 | SheetState::LiveJob { .. }
                 | SheetState::JobUnknown { .. },
-            ) => effects = self.switch_target(&mut sheet),
+            ) => {
+                if matches!(sheet.state, SheetState::LiveJob { .. }) {
+                    sheet.pending_steering = None;
+                    sheet.prompt = PromptEditor::default();
+                }
+                effects = self.switch_target(&mut sheet);
+            }
             (Key::Enter, SheetState::Ready { plan, .. }) if plan.landing.is_some() => {
                 effects = self.check_land(&mut sheet);
             }
             (Key::Enter, SheetState::Ready { .. }) => effects = self.launch(&mut sheet),
             (Key::Char('o'), SheetState::LiveJob { check, view }) => {
                 let (check, view) = (check.clone(), view.clone());
+                sheet.pending_steering = None;
+                sheet.prompt = PromptEditor::default();
                 let settings = self.reopen_settings(&check.job);
                 let policy = self.policies.for_owner(check.job.owner());
                 effects = open_existing(
@@ -625,6 +694,16 @@ impl App {
                     &self.removed_env,
                 );
             }
+            (Key::Char('w'), SheetState::LiveJob { check, .. }) => {
+                effects = vec![Effect::FocusJobWindow {
+                    session: check.job.session.clone(),
+                    worktree: check.job.worktree.clone(),
+                }];
+            }
+            (Key::Char('s'), SheetState::LiveJob { .. }) => {
+                sheet.prompt_scroll = 0;
+                sheet.editing = true;
+            }
             (
                 Key::Char('f'),
                 SheetState::LiveJob { check, view } | SheetState::JobUnknown { check, view },
@@ -633,6 +712,8 @@ impl App {
                 Some(refusal) => sheet.notice = Some(format!("can't start fresh: {refusal}")),
                 None => {
                     let (check, view) = (check.clone(), view.clone());
+                    sheet.pending_steering = None;
+                    sheet.prompt = PromptEditor::default();
                     effects = self.start_fresh(&mut sheet, check, &view);
                 }
             },
@@ -773,8 +854,20 @@ impl App {
             let becoming_land =
                 shown.landing.is_none() && decision.next_step == Some(NextStep::Land);
             if becoming_land || !request.target.same(&shown.target.repo) {
+                if decision.next_step != Some(shown.next_step) {
+                    sheet.edited_prompt = None;
+                } else {
+                    let text = sheet.prompt.text();
+                    let default = sheet.default_prompt.as_deref().unwrap_or(&shown.prompt);
+                    sheet.edited_prompt = (text != default).then_some(text);
+                }
                 sheet.notice = Some(if becoming_land {
                     "Not launched: the Next Step is now Land. Check its workspace, members and prompt, then press Enter to launch".to_owned()
+                } else if sheet.edited_prompt.is_some() {
+                    format!(
+                        "Not launched: the Landing Group target changed from {} to {}; your prompt edits were kept — review against the updated plan, or press R to reset to default",
+                        shown.target.repo, request.target
+                    )
                 } else {
                     format!(
                         "Not launched: the Landing Group target changed from {} to {}. The prompt is rebuilt; check the updated sheet, then press Enter to launch",
@@ -782,7 +875,6 @@ impl App {
                     )
                 });
                 sheet.accepted_head = None;
-                sheet.edited_prompt = None;
                 sheet.fresh = None;
                 if becoming_land {
                     sheet.linear = None;
@@ -968,12 +1060,15 @@ impl App {
             return ask_again(sheet, plan, view, moved_from, &change);
         }
         let default = sheet.default_prompt.as_deref().unwrap_or(&shown.prompt);
-        if sheet.prompt.text() != default {
+        let text = sheet.prompt.text();
+        if text != default {
+            sheet.edited_prompt = Some(text);
             sheet.notice = Some(
-                "The reviewers changed, so den rebuilt the prompt from its template; your edits to the prompt were replaced".to_owned(),
+                "The reviewers changed; your prompt edits were kept — review them against the new reviewers, or press R to reset to default".to_owned(),
             );
+        } else {
+            sheet.edited_prompt = None;
         }
-        sheet.edited_prompt = None;
         show_plan(sheet, plan, view, moved_from);
         Vec::new()
     }
@@ -1244,6 +1339,10 @@ impl App {
             // A Live Job: ask, never launch a second one silently.
             (Some(check), _) if check.is_live() => {
                 let log = asking_log(id, &sheet.item, "a Live Job", &check);
+                sheet.prompt = PromptEditor::default();
+                sheet.prompt_scroll = 0;
+                sheet.editing = false;
+                sheet.pending_steering = None;
                 sheet.state = SheetState::LiveJob {
                     check: Box::new(check),
                     view,
@@ -1295,8 +1394,21 @@ impl App {
         report: Box<LaunchReport>,
     ) -> Vec<Effect> {
         let mut effects = vec![finished_log(id, &report)];
-        // A new Job was recorded: check the Jobs again so the list marks it.
-        if matches!(report.outcome, LaunchOutcome::Launched { .. }) {
+        let is_reopen = matches!(
+            &self.overlay,
+            Some(OverlayState::Launch(sheet))
+                if sheet.id == id && matches!(sheet.state, SheetState::Reopening { .. })
+        );
+        // A new Job (or a failed fresh launch after Verify) was recorded:
+        // check the Jobs again so the list reflects the latest records.
+        if matches!(report.outcome, LaunchOutcome::Launched { .. })
+            || (!is_reopen
+                && matches!(
+                    report.outcome,
+                    LaunchOutcome::Failed { step, .. }
+                        if !matches!(step, LaunchStep::Verify | LaunchStep::RecordJob)
+                ))
+        {
             effects.push(Effect::CheckJobs);
         }
         let Some(mut sheet) = self.current_sheet(id) else {
@@ -1342,6 +1454,12 @@ impl App {
     fn remember_checks(&mut self, item: &WorkItemId, checks: &[JobCheck]) {
         self.job_checks.retain(|c| !c.job.subject.covers(item));
         self.job_checks.extend(checks.iter().cloned());
+    }
+
+    /// Maximum `(prompt_scroll, command_scroll)` for `sheet` at `self.size`.
+    pub(super) fn sheet_scroll_bounds(&self, sheet: &Sheet) -> (usize, usize) {
+        let view = super::view::launch::build(sheet);
+        crate::ui::launch::scroll_bounds(&view, self.size)
     }
 
     /// Takes the open sheet out of the overlay when it is sheet `id`.
@@ -1408,9 +1526,9 @@ fn sync_reviewers(sheet: &mut Sheet, decision: Option<&Decision>) {
         Some(field) => {
             if field.follows_suggestions() {
                 // A target switch may still hold prompt edits for the old list.
-                if field.suggested != suggested && sheet.edited_prompt.take().is_some() {
+                if field.suggested != suggested && sheet.edited_prompt.is_some() {
                     sheet.notice = Some(
-                        "The reviewers changed, so den rebuilt the prompt from its template; your edits to the prompt were replaced".to_owned(),
+                        "The reviewers changed; your prompt edits were kept — review them against the new reviewers, or press R to reset to default".to_owned(),
                     );
                 }
                 field.editor = PromptEditor::new(&reviewers::spell_list(&suggested));
@@ -1489,13 +1607,15 @@ fn ask_again(
         .default_prompt
         .as_deref()
         .is_some_and(|default| sheet.prompt.text() != default);
-    let replaced = if edited {
-        "; your edits to the prompt were replaced"
+    let prompt_note = if edited {
+        sheet.edited_prompt = Some(sheet.prompt.text());
+        "; your prompt edits were kept — review against the updated plan, or press R to reset to default"
     } else {
+        sheet.edited_prompt = None;
         ""
     };
     sheet.notice = Some(format!(
-        "Not launched: {change} since the sheet showed it. den planned again{replaced}; check the sheet, then press Enter to launch"
+        "Not launched: {change} since the sheet showed it. den planned again{prompt_note}; check the sheet, then press Enter to launch"
     ));
     let log = Effect::log(
         LogLevel::Info,
@@ -1504,7 +1624,6 @@ fn ask_again(
             sheet.id.0, sheet.item
         ),
     );
-    sheet.edited_prompt = None;
     show_plan(sheet, plan, view, moved_from);
     vec![log]
 }
@@ -1521,6 +1640,8 @@ fn show_plan(
     sheet.next_step = Some(plan.next_step);
     sheet.prompt = PromptEditor::new(sheet.edited_prompt.as_deref().unwrap_or(&plan.prompt));
     sheet.default_prompt = Some(plan.prompt.clone());
+    sheet.prompt_scroll = 0;
+    sheet.command_scroll = 0;
     sheet.state = SheetState::Ready {
         plan: Box::new(plan),
         view,

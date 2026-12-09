@@ -23,6 +23,20 @@ pub fn build(state: &State<'_>) -> Footer {
             hints: release_hints(sheet),
         };
     }
+    if matches!(state.overlay, Some(OverlayState::Palette(_))) {
+        return Footer {
+            hints: vec![
+                hint("↑↓", "select"),
+                hint(&ENTER_KEY.to_string(), "run"),
+                hint("esc", "close"),
+            ],
+        };
+    }
+    if state.scope.focus == Focus::Filter {
+        return Footer {
+            hints: vec![hint(&ENTER_KEY.to_string(), "keep"), hint("esc", "clear")],
+        };
+    }
     let mut hints = Vec::new();
     if state.scope.focus == Focus::Sidebar {
         hints.push(hint("↑↓", "move"));
@@ -96,10 +110,16 @@ fn launch_hints(sheet: &Sheet) -> Vec<KeyHint> {
         .as_ref()
         .filter(|l| l.writes.move_to.is_some() && !l.writes.finished)
         .map(|_| hint("m", "move"));
+    let reset = sheet
+        .default_prompt
+        .as_deref()
+        .filter(|default| sheet.prompt.text() != *default)
+        .map(|_| hint("R", "reset"));
     match sheet.state {
         SheetState::Ready { .. } => [hint("⏎", "launch"), hint("e", "edit")]
             .into_iter()
             .chain(sheet.reviewers.as_ref().map(|_| hint("r", "reviewers")))
+            .chain(reset)
             .chain(repo)
             .chain(toggle)
             .chain(switch)
@@ -108,18 +128,25 @@ fn launch_hints(sheet: &Sheet) -> Vec<KeyHint> {
         SheetState::ChooseRepo => repo.into_iter().chain([hint("esc", "cancel")]).collect(),
         SheetState::Writing { .. } => Vec::new(),
         SheetState::Stopped { .. } => vec![hint("esc", "close")],
-        SheetState::LiveJob { .. } if sheet.launch_refused.is_some() => {
-            [hint("o", "open existing")]
-                .into_iter()
-                .chain(switch)
-                .chain([hint("esc", "cancel")])
-                .collect()
-        }
-        SheetState::LiveJob { .. } => [hint("o", "open existing"), hint("f", "start fresh")]
-            .into_iter()
-            .chain(switch)
-            .chain([hint("esc", "cancel")])
-            .collect(),
+        SheetState::LiveJob { .. } if sheet.launch_refused.is_some() => [
+            hint("o", "open existing"),
+            hint("w", "focus"),
+            hint("s", "steer"),
+        ]
+        .into_iter()
+        .chain(switch)
+        .chain([hint("esc", "cancel")])
+        .collect(),
+        SheetState::LiveJob { .. } => [
+            hint("o", "open existing"),
+            hint("w", "focus"),
+            hint("s", "steer"),
+            hint("f", "start fresh"),
+        ]
+        .into_iter()
+        .chain(switch)
+        .chain([hint("esc", "cancel")])
+        .collect(),
         SheetState::JobUnknown { .. } => [hint("f", "start fresh")]
             .into_iter()
             .chain(switch)

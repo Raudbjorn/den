@@ -66,6 +66,7 @@ fn decision(
         landing: Landing::default(),
         start_order: None,
         suggested_reviewers_unread: None,
+        has_needs_decision: false,
     }
 }
 
@@ -275,4 +276,90 @@ fn scope_keeps_order_and_matches_owners_and_repos_case_insensitively() {
     );
     assert_eq!(in_scope(Scope::Repo(repo_id("octo/app"))), ["Octo/App#1"]);
     assert!(in_scope(Scope::Repo(repo_id("octo/none"))).is_empty());
+}
+
+#[test]
+fn waiting_on_me_with_needs_decision_sorts_before_other_waiting_on_me_rows() {
+    use den::domain::facts::ReviewVerdict;
+    use support::build::{ME, ObservationBuilder, now, pr};
+
+    let mut mine_needs_decision = decision(
+        item("pr", "o/r", 10),
+        Some(NextStep::AddressReview),
+        WaitingOn::Me,
+        UPDATED,
+    );
+    mine_needs_decision.has_needs_decision = true;
+    let mine_fix_ci_run = decision(
+        item("run", "o/r", 1),
+        Some(NextStep::FixCi),
+        WaitingOn::Me,
+        UPDATED,
+    );
+    let mine_conflicts = decision(
+        item("pr", "o/r", 2),
+        Some(NextStep::ResolveConflicts),
+        WaitingOn::Me,
+        UPDATED,
+    );
+    let mut someone_needs_decision = decision(
+        item("pr", "o/r", 11),
+        Some(NextStep::AddressReview),
+        WaitingOn::SomeoneElse,
+        UPDATED,
+    );
+    someone_needs_decision.has_needs_decision = true;
+
+    let ordered = ordering::order(vec![
+        someone_needs_decision.clone(),
+        mine_fix_ci_run.clone(),
+        mine_conflicts.clone(),
+        mine_needs_decision.clone(),
+    ]);
+    assert_eq!(
+        ids(&ordered),
+        ids(&[
+            mine_needs_decision,
+            mine_fix_ci_run,
+            mine_conflicts,
+            someone_needs_decision,
+        ])
+    );
+
+    // End-to-end through seam 1: an observed PointState::NeedsDecision promotes
+    // the PR ahead of other WaitingOn::Me items regardless of kind_rank.
+    let obs = ObservationBuilder::new()
+        .fully_read_owner("octo")
+        .repo("octo/app")
+        .pull_request(pr("octo/app", 1).author(ME).conflicting())
+        .pull_request(
+            pr("octo/app", 2)
+                .author(ME)
+                .passing("ci")
+                .approved()
+                .review_body(
+                    100,
+                    "alice",
+                    ReviewVerdict::Commented,
+                    "2026-11-10T10:00:00Z",
+                    true,
+                )
+                .comment(
+                    7,
+                    ME,
+                    "2026-11-11T10:00:00Z",
+                    "<!-- den:point 100.1 needs-decision -->\nPick API?",
+                ),
+        )
+        .build();
+    let decided = den::decide::decide(
+        &obs,
+        &den::domain::Viewers::of(&obs),
+        &den::domain::Policies::default(),
+        now(),
+    );
+    let ordered = ordering::order(decided);
+    assert_eq!(ids(&ordered), ["octo/app#2", "octo/app#1"]);
+    assert!(ordered[0].has_needs_decision);
+    assert!(!ordered[1].has_needs_decision);
 }

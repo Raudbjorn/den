@@ -87,6 +87,7 @@ fn harness_with(extra: Vec<LinearIssue>) -> Harness {
         launched_at: now(),
         // A coding Job: no permission mode (#39).
         permission_mode: None,
+        outcome: None,
     });
     harness.workspace.add_existing(WORKTREE_7);
     harness

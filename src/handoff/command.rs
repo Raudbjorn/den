@@ -205,6 +205,27 @@ pub fn kitty_invocation(window: &WindowCommand) -> Invocation {
         .args(claude_args(window))
 }
 
+/// The kitty remote-control invocation that opens a new OS window inside the
+/// controlled Kitty instance at `socket` (`KITTY_LISTEN_ON`), so follow-up
+/// focus and steer verbs can see and target it.
+pub fn kitty_remote_launch_invocation(socket: &str, window: &WindowCommand) -> Invocation {
+    Invocation::new(KITTY_PROGRAM)
+        .args([
+            "@",
+            "--to",
+            socket,
+            "launch",
+            "--type=os-window",
+            "--hold",
+            "--copy-env",
+            "--cwd",
+        ])
+        .arg(window.directory.clone())
+        .arg("--")
+        .args(program_words(window))
+        .args(claude_args(window))
+}
+
 /// What runs `claude`: `env -u <VAR>… claude` when variables are removed,
 /// else `claude` alone.
 fn program_words(window: &WindowCommand) -> Vec<String> {

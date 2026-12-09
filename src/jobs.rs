@@ -12,8 +12,9 @@
 //! of a Land Job; format-3 files load as is, having none. The next append
 //! writes the whole file in the current format, keeping every earlier record.
 //! Format 5 (#38) adds Linear Issue subjects alongside Landing Groups;
-//! format-4 files from either branch load without losing records.
-//!
+//! format-4 files from either branch load without losing records. Format 6
+//! adds an optional `outcome` on each record; format-5 files load with no
+//! outcome.
 //! A file from a newer den (a format above [`JOBS_FORMAT`]) is refused as such,
 //! never half-read and never overwritten: an older den can't tell what it would
 //! lose. So every new [`JobSubject`] variant, and every new record field an
@@ -57,7 +58,8 @@ pub const JOBS_FILE: &str = "jobs.json";
 ///    a den of format 3 could not decode.
 /// #41 reuses the format-3 permission-mode field without changing its shape.
 /// 5: adds Linear Issue subjects alongside format 4 Landing Groups (#38).
-pub const JOBS_FORMAT: u32 = 5;
+/// 6: adds an optional `outcome` ([`JobOutcome`]) to each record.
+pub const JOBS_FORMAT: u32 = 6;
 /// Milestone 1's format, still read and converted on load.
 const JOBS_FORMAT_GITHUB_ONLY: u32 = 1;
 /// Format 2: the current record without `permission_mode`, which decodes as
@@ -68,6 +70,8 @@ const JOBS_FORMAT_NO_PERMISSION_MODE: u32 = 2;
 const JOBS_FORMAT_NO_LANDING_GROUP: u32 = 3;
 /// Format 4: Landing Groups, or Linear subjects from pre-integration #38 builds.
 const JOBS_FORMAT_SEPARATE_LINEAR_SUBJECTS: u32 = 4;
+/// Format 5: the current record without `outcome`, which decodes as absent.
+const JOBS_FORMAT_NO_OUTCOME: u32 = 5;
 /// The largest Job records file den will read or write, in bytes.
 pub const MAX_JOBS_BYTES: u64 = 8 * 1024 * 1024;
 /// The lock file held while a record is appended, beside the records file.
@@ -218,6 +222,143 @@ impl fmt::Display for JobSubject {
     }
 }
 
+/// How a Job ended, derived strictly from observed facts (ADR-0013).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobOutcomeKind {
+    Merged,
+    Closed,
+    NeedsHuman,
+    Failed,
+    Abandoned,
+}
+
+impl JobOutcomeKind {
+    /// Whether the Job has ended and is no longer treated as a Live Job.
+    pub fn is_ended(self) -> bool {
+        !matches!(self, Self::NeedsHuman)
+    }
+
+    /// Whether this outcome is irreversible and cannot be replaced by any later
+    /// observation. [`Self::NeedsHuman`] is an attention state on an active Job;
+    /// [`Self::Abandoned`] marks a Job whose worktree vanished while open and
+    /// can still be reconciled to [`Self::Merged`] or [`Self::Closed`] once a
+    /// later survey observes the PR's final state.
+    pub fn is_final(self) -> bool {
+        matches!(self, Self::Merged | Self::Closed | Self::Failed)
+    }
+
+    /// Whether a Job carrying `self` may update its recorded outcome to `next`.
+    pub fn can_transition_to(self, next: Self) -> bool {
+        match self {
+            Self::NeedsHuman => next.is_ended(),
+            Self::Abandoned => matches!(next, Self::Merged | Self::Closed),
+            Self::Merged | Self::Closed | Self::Failed => false,
+        }
+    }
+}
+
+/// A recorded Job outcome and when den observed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOutcome {
+    pub kind: JobOutcomeKind,
+    pub recorded_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Exact identity of a recorded [`JobRecord`], disambiguating same-named
+/// sessions across different owners, worktrees, or launches.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct JobKey {
+    pub subject: JobSubject,
+    pub worktree: PathBuf,
+    pub launched_at: Timestamp,
+    pub session: String,
+}
+
+impl JobKey {
+    pub fn of(job: &JobRecord) -> Self {
+        Self {
+            subject: job.subject.folded(),
+            worktree: job.worktree.clone(),
+            launched_at: job.launched_at,
+            session: job.session.clone(),
+        }
+    }
+
+    pub fn matches(&self, job: &JobRecord) -> bool {
+        job.session == self.session
+            && job.worktree == self.worktree
+            && job.launched_at == self.launched_at
+            && job.subject.folded() == self.subject.folded()
+    }
+
+    /// Encodes this identity as a selector string for [`JobStore::update_outcome`].
+    pub fn to_selector(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| self.session.clone())
+    }
+
+    /// Parses a selector produced by [`Self::to_selector`], or `None` for a
+    /// bare session name.
+    pub fn parse_selector(selector: &str) -> Option<Self> {
+        selector
+            .starts_with('{')
+            .then(|| serde_json::from_str::<Self>(selector).ok())
+            .flatten()
+    }
+}
+
+fn can_update_outcome(existing: Option<&JobOutcome>, next: &JobOutcome) -> bool {
+    match existing {
+        None => true,
+        Some(current) => current.kind.can_transition_to(next.kind),
+    }
+}
+
+/// Applies `outcome` to the matching record in `jobs`.
+///
+/// `selector` is either an exact [`JobKey`] selector ([`JobKey::to_selector`])
+/// or a bare session name. A bare session name is accepted only when every
+/// matching record belongs to the same `(subject, worktree)`; when two
+/// different repos or worktrees share a session name, den refuses to guess
+/// (ADR-0013). Final outcomes (`Merged`, `Closed`, `Failed`) are immutable once
+/// set; `NeedsHuman` may transition to any ended outcome, and `Abandoned` may
+/// be reconciled to `Merged` or `Closed`.
+pub fn apply_outcome(jobs: &mut [JobRecord], selector: &str, outcome: &JobOutcome) -> bool {
+    let target = if let Some(key) = JobKey::parse_selector(selector) {
+        jobs.iter_mut()
+            .enumerate()
+            .filter(|(_, r)| key.matches(r))
+            .max_by_key(|(idx, r)| (r.launched_at, *idx))
+            .map(|(_, r)| r)
+    } else {
+        let mut distinct: Option<(JobSubject, &Path)> = None;
+        for record in jobs.iter().filter(|r| r.session == selector) {
+            let folded = record.subject.folded();
+            match &distinct {
+                None => distinct = Some((folded, record.worktree.as_path())),
+                Some((subject, worktree))
+                    if *subject == folded && *worktree == record.worktree.as_path() => {}
+                Some(_) => return false,
+            }
+        }
+        jobs.iter_mut()
+            .enumerate()
+            .filter(|(_, r)| r.session == selector)
+            .max_by_key(|(idx, r)| (r.launched_at, *idx))
+            .map(|(_, r)| r)
+    };
+    let Some(target) = target else {
+        return false;
+    };
+    if !can_update_outcome(target.outcome.as_ref(), outcome) {
+        return false;
+    }
+    target.outcome = Some(outcome.clone());
+    true
+}
+
 /// One launched Job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobRecord {
@@ -236,6 +377,9 @@ pub struct JobRecord {
     /// Reopening reads [`JobRecord::reopen_mode`], never this alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<PermissionMode>,
+    /// Observed outcome for this Job, once inferred from facts (format 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<JobOutcome>,
 }
 
 impl JobRecord {
@@ -333,6 +477,7 @@ impl From<GitHubOnlyRecord> for JobRecord {
             session: old.session,
             launched_at: old.launched_at,
             permission_mode: None,
+            outcome: None,
         }
     }
 }
@@ -376,6 +521,38 @@ impl FileJobStore {
             detail: detail.to_string(),
         }
     }
+
+    fn write_jobs(&self, jobs: Vec<JobRecord>) -> Result<(), JobStoreError> {
+        let envelope = Envelope {
+            format: JOBS_FORMAT,
+            jobs,
+        };
+        // Indented for a reader while it fits; compact when only that fits. A
+        // file milestone 1 wrote (indented, format 1) grows when its records
+        // are indented one level deeper as format 2, so near the bound only
+        // the compact form keeps the append from being refused.
+        let pretty = serde_json::to_vec_pretty(&envelope).map_err(|e| self.write_error(e))?;
+        let body = if pretty.len() as u64 > MAX_JOBS_BYTES {
+            serde_json::to_vec(&envelope).map_err(|e| self.write_error(e))?
+        } else {
+            pretty
+        };
+        if body.len() as u64 > MAX_JOBS_BYTES {
+            return Err(self.write_error(format!(
+                "adding this Job would exceed the {MAX_JOBS_BYTES}-byte records limit; existing records were kept"
+            )));
+        }
+        files::write_atomically(&self.path, &body).map_err(|e| self.write_error(e))
+    }
+
+    /// Records `outcome` on the exact Job identified by `key`.
+    pub fn update_outcome_for(
+        &self,
+        key: &JobKey,
+        outcome: &JobOutcome,
+    ) -> Result<bool, JobStoreError> {
+        self.update_outcome(&key.to_selector(), outcome)
+    }
 }
 
 impl JobStore for FileJobStore {
@@ -391,6 +568,7 @@ impl JobStore for FileJobStore {
             .format;
         match format {
             JOBS_FORMAT
+            | JOBS_FORMAT_NO_OUTCOME
             | JOBS_FORMAT_SEPARATE_LINEAR_SUBJECTS
             | JOBS_FORMAT_NO_LANDING_GROUP
             | JOBS_FORMAT_NO_PERMISSION_MODE => serde_json::from_slice::<Envelope>(&bytes)
@@ -423,25 +601,21 @@ impl JobStore for FileJobStore {
                 .map_err(|e| self.write_error(e))?;
         let mut jobs = self.load()?;
         jobs.push(job.clone());
-        let envelope = Envelope {
-            format: JOBS_FORMAT,
-            jobs,
-        };
-        // Indented for a reader while it fits; compact when only that fits. A
-        // file milestone 1 wrote (indented, format 1) grows when its records
-        // are indented one level deeper as format 2, so near the bound only
-        // the compact form keeps the append from being refused.
-        let pretty = serde_json::to_vec_pretty(&envelope).map_err(|e| self.write_error(e))?;
-        let body = if pretty.len() as u64 > MAX_JOBS_BYTES {
-            serde_json::to_vec(&envelope).map_err(|e| self.write_error(e))?
-        } else {
-            pretty
-        };
-        if body.len() as u64 > MAX_JOBS_BYTES {
-            return Err(self.write_error(format!(
-                "adding this Job would exceed the {MAX_JOBS_BYTES}-byte records limit; existing records were kept"
-            )));
+        self.write_jobs(jobs)
+    }
+
+    fn update_outcome(&self, session: &str, outcome: &JobOutcome) -> Result<bool, JobStoreError> {
+        if let Some(dir) = self.path.parent() {
+            files::ensure_private_dir(dir).map_err(|e| self.write_error(e))?;
         }
-        files::write_atomically(&self.path, &body).map_err(|e| self.write_error(e))
+        let _lock =
+            files::lock_exclusive(&self.lock_path(), Duration::from_secs(JOBS_LOCK_WAIT_SECS))
+                .map_err(|e| self.write_error(e))?;
+        let mut jobs = self.load()?;
+        if !apply_outcome(&mut jobs, session, outcome) {
+            return Ok(false);
+        }
+        self.write_jobs(jobs)?;
+        Ok(true)
     }
 }

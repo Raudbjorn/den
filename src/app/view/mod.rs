@@ -7,7 +7,7 @@ mod format;
 mod header;
 mod jobs;
 mod landing;
-mod launch;
+pub(super) mod launch;
 mod list;
 pub(crate) mod points;
 mod scope;
@@ -44,6 +44,8 @@ pub struct State<'a> {
     pub all_decisions: &'a [Decision],
     pub owners: &'a [String],
     pub scope: &'a ScopeState,
+    pub filter: &'a str,
+    pub filter_active: bool,
     /// The sidebar's rows, as Scopes.
     pub sidebar: Vec<Scope>,
     pub failure: Option<&'a SurveyFailure>,
@@ -77,6 +79,9 @@ pub fn build(state: &State<'_>) -> ViewModel {
             OverlayState::Launch(sheet) => Overlay::LaunchSheet(Box::new(launch::build(sheet))),
             OverlayState::Release(sheet) => {
                 Overlay::LaunchSheet(Box::new(launch::build_release(sheet)))
+            }
+            OverlayState::Palette(palette) => {
+                Overlay::Palette(super::overlay::build_palette_view(palette))
             }
         }),
         footer: footer::build(state),

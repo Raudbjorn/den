@@ -16,7 +16,7 @@ mod view;
 pub mod view_model;
 
 pub use effect::{Effect, LogLevel, LogRecord};
-pub use event::{Event, Key, LaunchId, SurveyId};
+pub use event::{Event, Key, LaunchId, SteeringId, SurveyId};
 pub use scope::Focus;
 pub use view_model::ViewModel;
 
@@ -31,9 +31,10 @@ use crate::{
         facts::{MemberStateAttempt, PullRequestRef},
     },
     handoff::{
-        JobCheck, JobsCheck,
+        JobCheck, JobsCheck, WorktreeState,
         prompts::{Prompts, PromptsError},
     },
+    jobs::{JobKey, JobOutcomeKind},
     layout::{Layout, TerminalSize},
     ordering,
     ports::{
@@ -44,7 +45,7 @@ use crate::{
 };
 use jiff::Timestamp;
 use scope::ScopeState;
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// The sheet over the screen, if any, with its state.
 #[derive(Debug, Clone)]
@@ -55,6 +56,8 @@ enum OverlayState {
     Launch(Box<launch::Sheet>),
     /// The Mark for release sheet (#38).
     Release(Box<release::ReleaseSheet>),
+    /// The command palette (`:` or `?`).
+    Palette(overlay::PaletteState),
 }
 
 /// A survey answer held until the startup cache read answers.
@@ -86,6 +89,8 @@ pub struct App {
     decisions: Vec<Decision>,
     /// The Scope, and the sidebar's focus and cursor.
     scope: ScopeState,
+    /// Active text filter over the list (`/`).
+    filter: String,
     /// The last survey's failure, when it produced no Observation.
     failure: Option<SurveyFailure>,
     selected: Option<WorkItemId>,
@@ -103,6 +108,7 @@ pub struct App {
     /// read by each launch sheet's workflow availability check (#41).
     claude_dir: Option<PathBuf>,
     next_launch: u64,
+    next_steering: u64,
     /// The recorded Jobs' worktree states (#14), newest first; refreshed at
     /// start, on `r`, after a launch, and per Work Item by a sheet's inspection.
     job_checks: Vec<JobCheck>,
@@ -143,6 +149,18 @@ pub struct App {
     linear_unsaved: bool,
     /// What the last `m` did (#77), and for which Work Item.
     copied: Option<(WorkItemId, Result<(), String>)>,
+    /// One-off notice for the header when no launch sheet is open (e.g. a
+    /// failed Kitty window focus from the main list or palette).
+    notice: Option<String>,
+    /// A Job check arrived while a survey round was in flight (or only cached
+    /// data was shown); recheck Jobs once the survey finishes cleanly.
+    recheck_jobs_after_survey: bool,
+    /// Missing-worktree terminal candidates awaiting a second fresh check
+    /// before persisting, so a restored worktree is never marked abandoned.
+    pending_outcome_checks: BTreeMap<JobKey, JobOutcomeKind>,
+    /// Outcomes already sent to the Store lane, avoiding duplicates while a
+    /// concurrent Remote-lane `CheckJobs` still reads the earlier file.
+    recorded_outcomes: BTreeMap<JobKey, JobOutcomeKind>,
 }
 
 impl App {
@@ -163,6 +181,7 @@ impl App {
             ordered: Vec::new(),
             decisions: Vec::new(),
             scope: ScopeState::default(),
+            filter: String::new(),
             failure: None,
             selected: None,
             detail_page: 0,
@@ -173,6 +192,7 @@ impl App {
             default_clone_root: None,
             claude_dir: None,
             next_launch: 0,
+            next_steering: 0,
             job_checks: Vec::new(),
             upstreams: UpstreamTargets::default(),
             policies,
@@ -186,6 +206,10 @@ impl App {
             upstream_problem: None,
             copied: None,
             start_note: None,
+            notice: None,
+            recheck_jobs_after_survey: false,
+            pending_outcome_checks: BTreeMap::new(),
+            recorded_outcomes: BTreeMap::new(),
         }
     }
 
@@ -265,23 +289,42 @@ impl App {
             }
             Event::CacheLoaded { outcome } => self.cache_loaded(outcome),
             Event::CacheStored { outcome } => cache_stored(outcome),
-            Event::LaunchInspected { id, view } => self.launch_inspected(id, view),
+            Event::LaunchInspected { id, view } => {
+                for check in &view.job_checks {
+                    if check.state != WorktreeState::Missing {
+                        self.pending_outcome_checks.remove(&JobKey::of(&check.job));
+                    }
+                }
+                self.launch_inspected(id, view)
+            }
             Event::LaunchFinished { id, report } => self.launch_finished(id, report),
             Event::LinearIssueRead { id, read } => self.linear_issue_read(id, *read),
             Event::LinearWriteFinished { id, write, outcome } => {
                 self.linear_write_finished(id, write, *outcome)
             }
             Event::JobsChecked { outcome } => self.jobs_checked(outcome),
+            Event::JobOutcomeRecordFailed {
+                session,
+                kind,
+                error,
+            } => self.job_outcome_record_failed(&session, kind, &error),
             Event::UpstreamsStored { outcome } => self.upstreams_stored(outcome),
             Event::Copied { item, outcome } => self.copy_finished(item, outcome),
+            Event::Notice { message } => self.notice_received(message),
+            Event::SteeringFinished {
+                id,
+                error,
+                pre_delivery,
+            } => self.steering_finished(id, error, pre_delivery),
         };
         effects.extend(self.finish_land_check());
+        effects.extend(self.finish_job_outcome_check());
         (self.view(), effects)
     }
 
     /// The current ViewModel, without changing anything.
     pub fn view(&self) -> ViewModel {
-        view::build(&view::State {
+        let mut vm = view::build(&view::State {
             config: &self.config,
             surveying: self.running.is_some(),
             observation: self.shown.as_ref().map(|s| &s.observation),
@@ -291,6 +334,8 @@ impl App {
             all_decisions: &self.ordered,
             owners: self.owners(),
             scope: &self.scope,
+            filter: &self.filter,
+            filter_active: self.scope.focus == Focus::Filter,
             sidebar: self.sidebar_entries(),
             failure: self.failure.as_ref(),
             selected: self.selected_index(),
@@ -303,8 +348,14 @@ impl App {
             upstream_note: self.upstream_note(),
             legacy_marker_prefixes: self.policies.legacy_marker_prefixes(),
             copied: self.copied.as_ref(),
-            start_note: self.start_note.as_deref(),
-        })
+            start_note: self.notice.as_deref().or(self.start_note.as_deref()),
+        });
+        if let Some(notice) = &self.notice
+            && self.shown.is_none()
+        {
+            vm.header.status = format!("{notice} {} {}", view_model::SEPARATOR, vm.header.status);
+        }
+        vm
     }
 
     fn start(&mut self) -> Vec<Effect> {
@@ -344,9 +395,11 @@ impl App {
                 }
                 "survey"
             }
-            Effect::InspectLaunch { id, .. }
-            | Effect::Launch { id, .. }
-            | Effect::Reopen { id, .. } => {
+            Effect::InspectLaunch { id, .. } => {
+                self.launch_not_queued(id, reason.clone());
+                "launch request"
+            }
+            Effect::Launch { id, .. } | Effect::Reopen { id, .. } => {
                 self.launch_not_queued(id, reason.clone());
                 "launch request"
             }
@@ -398,7 +451,34 @@ impl App {
                 return self.copy_finished(item, Err(format!("not queued: {reason}")));
             }
             Effect::StoreCache { .. } => "save cache",
-            Effect::CheckJobs => "check Jobs",
+            Effect::CheckJobs => {
+                self.recheck_jobs_after_survey = false;
+                self.pending_outcome_checks.clear();
+                "check Jobs"
+            }
+            Effect::RecordJobOutcome { session, outcome } => {
+                self.clear_recorded_outcome(&session, outcome.kind);
+                "record Job outcome"
+            }
+            Effect::FocusJobWindow { .. } => {
+                self.store_notice(format!("Could not queue Kitty window focus: {reason}"));
+                "focus Kitty window"
+            }
+            Effect::SendJobText { id, text, .. } => {
+                let mut notice = format!("Could not queue Kitty window text: {reason}");
+                if let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut()
+                    && matches!(sheet.state, launch::SheetState::LiveJob { .. })
+                    && sheet
+                        .pending_steering
+                        .as_ref()
+                        .is_some_and(|(pending_id, _)| *pending_id == id)
+                {
+                    sheet.pending_steering = None;
+                    restore_steering_draft(sheet, &text, &mut notice);
+                }
+                self.store_notice(notice);
+                "send text to Kitty window"
+            }
             Effect::Quit => "quit",
             Effect::Log(_) => "log",
         };
@@ -433,6 +513,7 @@ impl App {
         let id = SurveyId(self.next_survey);
         self.next_survey += 1;
         self.running = Some(id);
+        self.pending_outcome_checks.clear();
         let mut effects = vec![Effect::log(
             LogLevel::Info,
             format!("survey {} started for {}", id.0, request.target),
@@ -466,6 +547,7 @@ impl App {
     }
 
     fn key(&mut self, key: Key) -> Vec<Effect> {
+        self.notice = None;
         // The launch sheet claims every key.
         if let Some(OverlayState::Launch(_)) = &self.overlay
             && let Some(OverlayState::Launch(sheet)) = self.overlay.take()
@@ -477,6 +559,16 @@ impl App {
             && let Some(OverlayState::Release(sheet)) = self.overlay.take()
         {
             return self.release_key(sheet, key);
+        }
+        // And the command palette.
+        if let Some(OverlayState::Palette(_)) = &self.overlay
+            && let Some(OverlayState::Palette(palette)) = self.overlay.take()
+        {
+            return self.palette_key(palette, key);
+        }
+        // Typing into the `/` filter claims keys before scope and list navigation.
+        if self.scope.focus == Focus::Filter {
+            return self.filter_key(key);
         }
         if matches!(key, Key::PageUp | Key::PageDown) {
             self.detail_page =
@@ -520,6 +612,23 @@ impl App {
             Key::Char('c') => self.open_launch_sheet(),
             Key::Char('u') if self.scope.focus == Focus::Sidebar => self.toggle_upstream(),
             Key::Char('m') => self.copy_markers(),
+            Key::Char('f') => self.focus_live_job(),
+            Key::Char('/') => {
+                if matches!(self.overlay, Some(OverlayState::DetailSheet)) {
+                    self.overlay = None;
+                }
+                self.scope.focus = Focus::Filter;
+                Vec::new()
+            }
+            Key::Char(':') | Key::Char('?') => {
+                self.open_palette();
+                Vec::new()
+            }
+            Key::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.apply_scope();
+                Vec::new()
+            }
             Key::Enter
             | Key::Esc
             | Key::Char(_)
@@ -532,6 +641,33 @@ impl App {
             | Key::End
             | Key::PageUp
             | Key::PageDown => Vec::new(),
+        }
+    }
+
+    fn filter_key(&mut self, key: Key) -> Vec<Effect> {
+        match key {
+            Key::Interrupt => vec![Effect::Quit],
+            Key::Esc => {
+                self.filter.clear();
+                self.scope.focus = Focus::List;
+                self.apply_scope();
+                Vec::new()
+            }
+            Key::Enter => {
+                self.scope.focus = Focus::List;
+                Vec::new()
+            }
+            Key::Backspace => {
+                self.filter.pop();
+                self.apply_scope();
+                Vec::new()
+            }
+            Key::Char(c) if !c.is_control() => {
+                self.filter.push(c);
+                self.apply_scope();
+                Vec::new()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -779,6 +915,7 @@ impl App {
     /// Shows `shown`, deciding its Work Items as of `now`, keeping the selection.
     fn show(&mut self, shown: CachedObservation, now: Timestamp) {
         self.shown = Some(shown);
+        self.pending_outcome_checks.clear();
         self.decide_shown(now);
     }
 
@@ -830,6 +967,7 @@ impl App {
     fn apply_scope(&mut self) {
         self.decisions = ordering::in_scope(&self.ordered, &self.scope.scope)
             .filter(|d| d.not_tracked.is_none())
+            .filter(|d| matches_filter(d, &self.filter))
             .cloned()
             .collect();
         self.keep_selection();
@@ -870,6 +1008,91 @@ impl App {
         vec![log]
     }
 
+    /// `f` (or the command palette's "Focus live Job"): focuses the Kitty window
+    /// for the selected Work Item's Live Job, if it has one.
+    pub(super) fn focus_live_job(&mut self) -> Vec<Effect> {
+        let Some(item) = self.selected.as_ref() else {
+            self.notice = Some("No Work Item selected to focus".to_owned());
+            return Vec::new();
+        };
+        let Some(check) =
+            crate::handoff::live::most_telling(&self.job_checks, item).filter(|c| c.is_live())
+        else {
+            self.notice = Some("No Live Job to focus for the selected Work Item".to_owned());
+            return Vec::new();
+        };
+        vec![Effect::FocusJobWindow {
+            session: check.job.session.clone(),
+            worktree: check.job.worktree.clone(),
+        }]
+    }
+
+    fn store_notice(&mut self, message: String) {
+        if let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut() {
+            sheet.notice = Some(message);
+        } else {
+            self.notice = Some(message);
+        }
+    }
+
+    fn notice_received(&mut self, message: String) -> Vec<Effect> {
+        self.store_notice(message.clone());
+        vec![Effect::log(LogLevel::Warn, message)]
+    }
+
+    fn steering_finished(
+        &mut self,
+        id: SteeringId,
+        error: Option<String>,
+        pre_delivery: bool,
+    ) -> Vec<Effect> {
+        let matched_draft = if let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut()
+            && matches!(sheet.state, launch::SheetState::LiveJob { .. })
+            && sheet
+                .pending_steering
+                .as_ref()
+                .is_some_and(|(pending_id, _)| *pending_id == id)
+        {
+            sheet.pending_steering.take().map(|(_, draft)| draft)
+        } else {
+            None
+        };
+        let Some(message) = error else {
+            return Vec::new();
+        };
+        let mut notice = message.clone();
+        if pre_delivery
+            && let Some(draft) = matched_draft
+            && let Some(OverlayState::Launch(sheet)) = self.overlay.as_mut()
+            && matches!(sheet.state, launch::SheetState::LiveJob { .. })
+        {
+            restore_steering_draft(sheet, &draft, &mut notice);
+        }
+        self.store_notice(notice);
+        vec![Effect::log(LogLevel::Warn, message)]
+    }
+
+    fn clear_recorded_outcome(&mut self, selector: &str, kind: JobOutcomeKind) {
+        if let Some(key) = JobKey::parse_selector(selector)
+            && self.recorded_outcomes.get(&key) == Some(&kind)
+        {
+            self.recorded_outcomes.remove(&key);
+        }
+    }
+
+    fn job_outcome_record_failed(
+        &mut self,
+        selector: &str,
+        kind: JobOutcomeKind,
+        error: &str,
+    ) -> Vec<Effect> {
+        self.clear_recorded_outcome(selector, kind);
+        vec![Effect::log(
+            LogLevel::Warn,
+            format!("could not record Job outcome: {error}"),
+        )]
+    }
+
     fn selected_index(&self) -> Option<usize> {
         let selected = self.selected.as_ref()?;
         self.decisions
@@ -902,6 +1125,40 @@ impl App {
 }
 
 impl App {
+    /// Whether `self.shown` is a current, live survey result suitable for
+    /// inferring Job outcomes (not cached, not failed, and no survey in flight).
+    fn can_infer_outcomes(&self) -> bool {
+        self.shown.is_some()
+            && self.now.is_some()
+            && !self.from_cache
+            && !self.awaiting_cache
+            && self.running.is_none()
+            && self.linear_running.is_none()
+            && self.member_states_running.is_none()
+            && self.failure.is_none()
+    }
+
+    /// Once a survey round settles, rechecks Jobs if an earlier check arrived
+    /// while the survey was still running.
+    fn finish_job_outcome_check(&mut self) -> Vec<Effect> {
+        if !self.recheck_jobs_after_survey {
+            return Vec::new();
+        }
+        if self.running.is_some()
+            || self.linear_running.is_some()
+            || self.member_states_running.is_some()
+            || self.awaiting_cache
+        {
+            return Vec::new();
+        }
+        self.recheck_jobs_after_survey = false;
+        if self.can_infer_outcomes() {
+            vec![Effect::CheckJobs]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// The Jobs' worktrees were checked: the list and detail mark them. On an
     /// error the earlier checks stay (and `c` refuses until the records read).
     fn jobs_checked(&mut self, outcome: Result<Box<JobsCheck>, String>) -> Vec<Effect> {
@@ -911,7 +1168,7 @@ impl App {
                 let unknown = check
                     .checks
                     .iter()
-                    .filter(|c| matches!(c.state, crate::handoff::WorktreeState::Unknown(_)))
+                    .filter(|c| matches!(c.state, WorktreeState::Unknown(_)))
                     .count();
                 let log = Effect::log(
                     LogLevel::Info,
@@ -921,13 +1178,76 @@ impl App {
                         check.not_checked
                     ),
                 );
+                let mut effects = vec![log];
+                if !self.can_infer_outcomes() {
+                    // Defer outcome inference while a survey is in flight (or
+                    // only cached/failed facts are shown) so stale facts never
+                    // persist a terminal outcome.
+                    let has_open_job = check.checks.iter().any(|c| {
+                        let key = JobKey::of(&c.job);
+                        let persisted_final =
+                            c.job.outcome.as_ref().is_some_and(|o| o.kind.is_final());
+                        let emitted_final = self
+                            .recorded_outcomes
+                            .get(&key)
+                            .is_some_and(|k| k.is_final());
+                        !persisted_final && !emitted_final
+                    });
+                    if has_open_job {
+                        self.recheck_jobs_after_survey = true;
+                    }
+                    self.pending_outcome_checks.clear();
+                } else if let (Some(shown), Some(now)) = (&self.shown, self.now) {
+                    let inferred = crate::handoff::live::infer_outcomes(
+                        &check.checks,
+                        &shown.observation,
+                        self.policies.legacy_marker_prefixes(),
+                        now,
+                    );
+                    let previous_pending = std::mem::take(&mut self.pending_outcome_checks);
+                    let mut needs_recheck = false;
+                    for (key, outcome) in inferred {
+                        if let Some(prev) = self.recorded_outcomes.get(&key)
+                            && !prev.can_transition_to(outcome.kind)
+                        {
+                            continue;
+                        }
+                        if outcome.kind.is_ended() {
+                            // Revalidate missing worktrees with a second fresh
+                            // check before persisting an ended outcome, so a
+                            // restored worktree is never marked abandoned.
+                            if previous_pending.get(&key) == Some(&outcome.kind) {
+                                self.recorded_outcomes.insert(key.clone(), outcome.kind);
+                                effects.push(Effect::RecordJobOutcome {
+                                    session: key.to_selector(),
+                                    outcome,
+                                });
+                            } else {
+                                self.pending_outcome_checks.insert(key, outcome.kind);
+                                needs_recheck = true;
+                            }
+                        } else {
+                            self.recorded_outcomes.insert(key.clone(), outcome.kind);
+                            effects.push(Effect::RecordJobOutcome {
+                                session: key.to_selector(),
+                                outcome,
+                            });
+                        }
+                    }
+                    if needs_recheck {
+                        effects.push(Effect::CheckJobs);
+                    }
+                }
                 self.job_checks = check.checks;
-                vec![log]
+                effects
             }
-            Err(error) => vec![Effect::log(
-                LogLevel::Warn,
-                format!("could not check the Jobs: {error}"),
-            )],
+            Err(error) => {
+                self.pending_outcome_checks.clear();
+                vec![Effect::log(
+                    LogLevel::Warn,
+                    format!("could not check the Jobs: {error}"),
+                )]
+            }
         }
     }
 }
@@ -1350,4 +1670,41 @@ fn survey_log(id: SurveyId, observation: &Observation) -> Effect {
             incomplete.join("; ")
         ),
     )
+}
+
+/// Case-insensitive token-AND filter over repo, reference, title and Next Step.
+fn matches_filter(decision: &Decision, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let repo = decision
+        .item
+        .id
+        .repo()
+        .map_or_else(|| decision.item.id.owner().to_owned(), ToString::to_string);
+    let reference = decision.item.reference();
+    let step = decision
+        .next_step
+        .map(crate::domain::NextStep::label)
+        .unwrap_or("");
+    let haystack = format!(
+        "{repo} {reference} {repo}{reference} {} {step}",
+        decision.item.title
+    )
+    .to_lowercase();
+    q.split_whitespace()
+        .all(|tok| haystack.contains(&tok.to_lowercase()))
+}
+
+/// Restores an unsent pre-delivery steering `draft` into `sheet.prompt` when
+/// the user isn't editing or has an empty editor; otherwise keeps their active
+/// typing untouched and preserves the unsent text in `notice`.
+fn restore_steering_draft(sheet: &mut launch::Sheet, draft: &str, notice: &mut String) {
+    if !sheet.editing || sheet.prompt.text().is_empty() {
+        sheet.prompt = editor::PromptEditor::new(draft);
+        sheet.prompt_scroll = 0;
+    } else {
+        notice.push_str(&format!(" (unsent: {draft})"));
+    }
 }

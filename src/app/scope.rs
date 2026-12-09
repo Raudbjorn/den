@@ -19,6 +19,7 @@ pub enum Focus {
     #[default]
     List,
     Sidebar,
+    Filter,
 }
 
 /// What a key did to the Scope state.
@@ -43,9 +44,12 @@ pub struct ScopeState {
 impl ScopeState {
     /// Handles a Scope key. `entries` are the sidebar's rows, in order.
     pub fn key(&mut self, key: Key, owners: &[String], entries: &[Scope]) -> Outcome {
+        if self.focus == Focus::Filter {
+            return Outcome::Unhandled;
+        }
         match (key, self.focus) {
-            // Quit and refresh work whichever pane has focus.
-            (Key::Char('q' | 'r') | Key::Interrupt, _) => Outcome::Unhandled,
+            // Quit, refresh, filter and command palette work whichever pane has focus.
+            (Key::Char('q' | 'r' | ':' | '?' | '/') | Key::Interrupt, _) => Outcome::Unhandled,
             (Key::Tab, Focus::List) => {
                 self.focus = Focus::Sidebar;
                 if !entries.iter().any(|e| e.same(&self.cursor)) {
@@ -78,7 +82,7 @@ impl ScopeState {
             (Key::Char('u'), Focus::Sidebar) => Outcome::Unhandled,
             // While the sidebar has focus, other keys do nothing.
             (_, Focus::Sidebar) => Outcome::Moved,
-            (_, Focus::List) => Outcome::Unhandled,
+            (_, Focus::List | Focus::Filter) => Outcome::Unhandled,
         }
     }
 

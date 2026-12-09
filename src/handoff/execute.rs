@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     domain::{NextStep, WorkItemId, WorkItemKind, facts::PullRequestRef},
-    jobs::JobRecord,
+    jobs::{JobOutcome, JobOutcomeKind, JobRecord},
     ports::{JobStore, Launcher, Workspace, WorktreeAdd, WorktreeStart},
 };
 use jiff::Timestamp;
@@ -76,7 +76,58 @@ pub fn execute(
 ) -> LaunchReport {
     let mut done = Vec::new();
     let outcome = run(plan, workspace, launcher, jobs, now, &mut done);
+    if let LaunchOutcome::Failed { step, error } = &outcome
+        && should_record_failed_launch(*step, error)
+    {
+        let failed_job = JobRecord {
+            subject: plan.subject(),
+            next_step: plan.next_step,
+            target: plan.target.repo.clone(),
+            main_clone: plan.main_clone.path.clone(),
+            worktree: plan.worktree.clone(),
+            branch: plan.branch.name.clone(),
+            session: plan.session.clone(),
+            launched_at: now,
+            permission_mode: plan.permission_mode,
+            outcome: Some(JobOutcome {
+                kind: JobOutcomeKind::Failed,
+                recorded_at: now,
+                detail: Some(format!("could not {step}: {error}")),
+            }),
+        };
+        if let Err(record_err) = jobs.record(&failed_job) {
+            tracing::warn!(
+                session = %plan.session,
+                error = %record_err,
+                "could not record failed Job launch"
+            );
+        }
+    }
     LaunchReport { done, outcome }
+}
+
+/// Whether a failed launch step definitively did not start a Job and should be
+/// recorded as [`JobOutcomeKind::Failed`]. A timed-out or wait-failed
+/// [`LaunchStep::OpenWindow`] is ambiguous (Kitty may still have opened the
+/// window), so den refuses to mark it terminally failed.
+fn should_record_failed_launch(step: LaunchStep, error: &str) -> bool {
+    match step {
+        LaunchStep::Clone
+        | LaunchStep::Fetch
+        | LaunchStep::AddWorktree
+        | LaunchStep::CopyCommand => true,
+        LaunchStep::OpenWindow => !is_uncertain_open_window_error(error),
+        LaunchStep::Verify | LaunchStep::RecordJob => false,
+    }
+}
+
+fn is_uncertain_open_window_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("did not finish within")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("output pipes open")
+        || (lower.contains("waiting for `") && lower.contains("` failed:"))
 }
 
 fn run(
@@ -252,6 +303,7 @@ fn run(
         session: plan.session.clone(),
         launched_at: now,
         permission_mode: plan.permission_mode,
+        outcome: None,
     };
     if let Err(e) = jobs.record(&job) {
         return failed(LaunchStep::RecordJob, e.to_string());

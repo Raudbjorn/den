@@ -4,8 +4,8 @@
 use super::{
     build::now,
     fakes::{
-        FakeCache, FakeGitHub, FakeJobs, FakeLauncher, FakeLinear, FakeLinearWriter, FakeUpstreams,
-        FakeWorkspace, FixedClock,
+        FakeCache, FakeGitHub, FakeJobs, FakeLauncher, FakeLinear, FakeLinearWriter,
+        FakeTerminalControl, FakeUpstreams, FakeWorkspace, FixedClock,
     },
 };
 use den::{
@@ -126,6 +126,7 @@ impl Harness {
                 jobs: jobs.clone(),
                 upstreams: upstreams.clone(),
                 clock: Arc::new(FixedClock(now())),
+                terminal_control: None,
             },
             app,
             github,
@@ -150,6 +151,16 @@ impl Harness {
     pub fn with_start(mut self, start: den::start::Start) -> Self {
         self.app = self.app.with_start(start);
         self.view = self.app.view();
+        self
+    }
+
+    /// Connects a Kitty remote-control test double to the harness's ports.
+    #[must_use]
+    pub fn with_terminal_control(
+        mut self,
+        ctrl: Arc<impl den::ports::TerminalControl + 'static>,
+    ) -> Self {
+        self.ports.terminal_control = Some(ctrl);
         self
     }
 

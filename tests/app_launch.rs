@@ -18,7 +18,7 @@ use den::{
         BranchStart, LaunchPlan, SessionStart, SettingSources, WindowCommand,
         prompts::{self, Prompts},
     },
-    jobs::JobStoreError,
+    jobs::{JobOutcomeKind, JobStoreError},
     ports::{WorktreeAdd, WorktreeStart},
 };
 use std::{collections::BTreeMap, path::PathBuf};
@@ -577,7 +577,25 @@ fn a_failing_step_stops_the_launch_and_reports_what_was_done_without_deleting_it
     ] {
         assert!(text.contains(expected), "missing {expected:?} in\n{text}");
     }
-    assert!(harness.jobs.records().is_empty(), "no Job is recorded");
+    let records = harness.jobs.records();
+    assert_eq!(
+        records.len(),
+        1,
+        "failed fresh launch records a Failed outcome"
+    );
+    assert_eq!(
+        records[0].outcome.as_ref().map(|o| o.kind),
+        Some(JobOutcomeKind::Failed)
+    );
+    assert!(
+        records[0]
+            .outcome
+            .as_ref()
+            .and_then(|o| o.detail.as_deref())
+            .is_some_and(|d| d.contains("open the kitty window")),
+        "{:?}",
+        records[0].outcome
+    );
     // The worktree stays: only the two changing calls, no removal.
     assert_eq!(harness.workspace.calls().len(), 2);
 }
@@ -1006,4 +1024,355 @@ fn a_job_on_a_pr_whose_author_den_cannot_tell_starts_with_user_settings_only() {
         harness.launcher.windows()[0].setting_sources,
         SettingSources::UserOnly
     );
+}
+
+#[test]
+fn editing_the_prompt_survives_ask_again_and_shift_r_resets_to_default() {
+    let mut harness = started(launch_config(&[]), observation().build());
+    with_upstream_clone(&harness);
+
+    // Start a refresh that will land while the launch sheet is open and change
+    // PR #7's Next Step from Address review to Fix CI.
+    let survey = harness.key(Key::Char('r'));
+    harness.answer(Ok(ObservationBuilder::new()
+        .owner("octo")
+        .owner("other")
+        .repo("octo/app")
+        .pull_request(pr("octo/app", 7).author(ME).failing_required("build"))
+        .build()));
+
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::Ready);
+    assert_eq!(sheet(&harness).next_step, "Address review");
+
+    // Edit the prompt in place.
+    press(&mut harness, Key::Char('e'));
+    for ch in " keep this note".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    press(&mut harness, Key::Esc);
+    let Some(prompt_field) = sheet(&harness).prompt.as_ref() else {
+        assert!(sheet(&harness).prompt.is_some());
+        return;
+    };
+    let edited = prompt_field.text.clone();
+    assert!(edited.ends_with(" keep this note"), "{edited}");
+
+    // A single-line prompt has no overflow, so PageDown stays clamped at 0.
+    press(&mut harness, Key::PageDown);
+    assert_eq!(sheet(&harness).prompt_scroll, 0);
+    press(&mut harness, Key::PageUp);
+    assert_eq!(sheet(&harness).prompt_scroll, 0);
+
+    // Land the in-flight survey so the PR's Next Step is now Fix CI.
+    for effect in &survey {
+        harness.perform(effect);
+    }
+
+    // Enter triggers ask_again: nothing launches yet, and the edited prompt is kept.
+    press(&mut harness, Key::Enter);
+    assert!(launch_plans(&harness).is_empty());
+    let asked = sheet(&harness).clone();
+    assert_eq!(asked.next_step, "Fix CI");
+    assert_eq!(
+        asked.prompt.as_ref().map(|p| p.text.as_str()),
+        Some(edited.as_str())
+    );
+    assert!(
+        messages(&asked).contains(
+            "your prompt edits were kept — review against the updated plan, or press R to reset to default"
+        ),
+        "{}",
+        messages(&asked)
+    );
+
+    // Pressing R explicitly resets the prompt to the updated plan's default.
+    press(&mut harness, Key::Char('R'));
+    let reset_prompt = sheet(&harness)
+        .prompt
+        .as_ref()
+        .map(|p| p.text.as_str())
+        .unwrap_or_default();
+    assert!(
+        reset_prompt.starts_with("/diagnosing-bugs"),
+        "expected updated Fix CI default prompt, got {reset_prompt:?}"
+    );
+    assert_ne!(reset_prompt, edited);
+}
+
+#[test]
+fn command_palette_opens_filters_and_dispatches_the_chosen_command() {
+    let mut harness = started(launch_config(&[]), observation().build());
+    with_upstream_clone(&harness);
+
+    // `:` opens the palette with all commands.
+    press(&mut harness, Key::Char(':'));
+    let initial_count = match &harness.view.overlay {
+        Some(Overlay::Palette(palette)) => {
+            assert_eq!(palette.query, "");
+            assert_eq!(palette.selected, 0);
+            palette.items.len()
+        }
+        other => {
+            assert!(matches!(other, Some(Overlay::Palette(_))), "{other:?}");
+            return;
+        }
+    };
+    assert!(initial_count >= 6);
+
+    // Esc closes the palette.
+    press(&mut harness, Key::Esc);
+    assert!(harness.view.overlay.is_none());
+
+    // `?` also opens the palette; typing narrows items and Enter dispatches Launch Job.
+    press(&mut harness, Key::Char('?'));
+    for ch in "launch".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    match &harness.view.overlay {
+        Some(Overlay::Palette(palette)) => {
+            assert_eq!(palette.query, "launch");
+            assert_eq!(palette.items.len(), 1);
+            assert_eq!(palette.items[0].label, "Launch Job");
+            assert_eq!(palette.items[0].shortcut, "c");
+        }
+        other => {
+            assert!(matches!(other, Some(Overlay::Palette(_))), "{other:?}");
+            return;
+        }
+    }
+    press(&mut harness, Key::Enter);
+    assert!(
+        matches!(harness.view.overlay, Some(Overlay::LaunchSheet(_))),
+        "{:?}",
+        harness.view.overlay
+    );
+
+    // Close launch sheet, open palette, filter to Filter, and dispatch.
+    press(&mut harness, Key::Esc);
+    press(&mut harness, Key::Char(':'));
+    for ch in "filter".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    press(&mut harness, Key::Enter);
+    assert!(harness.view.overlay.is_none());
+    assert!(harness.view.header.filter_active);
+    press(&mut harness, Key::Esc);
+
+    // Dispatch Quit via palette.
+    press(&mut harness, Key::Char(':'));
+    for ch in "quit".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    let effects = harness.key(Key::Enter);
+    assert!(effects.contains(&Effect::Quit), "{effects:?}");
+}
+
+#[test]
+fn palette_toggle_upstream_requires_sidebar_focus_and_never_mutates_from_list() {
+    use den::{domain::UpstreamTargets, ordering::Scope};
+    use std::sync::Arc;
+    use support::{
+        build::repo_id,
+        fakes::{FakeCache, FakeUpstreams},
+    };
+
+    let fork = "octo/fork-a";
+    let upstream = "upstream-org/fork-a";
+    let other_repo = "octo/repo-b";
+    let store = Arc::new(FakeUpstreams::default());
+    let mut harness =
+        Harness::with_stores(Ok(launch_config(&[])), FakeCache::default(), store.clone());
+    harness.answer(Ok(ObservationBuilder::new()
+        .owner("octo")
+        .fork(fork, Some(upstream))
+        .repo(other_repo)
+        .pull_request(pr(fork, 1).author(ME).changes_requested())
+        .pull_request(pr(other_repo, 2).author(ME).changes_requested())
+        .build()));
+    harness.start();
+
+    // Focus the sidebar and park its cursor on fork A (`octo/fork-a`).
+    press(&mut harness, Key::Tab);
+    assert!(harness.view.sidebar.focused);
+    let fork_scope = Scope::Repo(repo_id(fork));
+    let Some(fork_row_idx) = harness
+        .view
+        .sidebar
+        .rows
+        .iter()
+        .position(|row| row.scope == fork_scope)
+    else {
+        assert!(
+            harness
+                .view
+                .sidebar
+                .rows
+                .iter()
+                .any(|row| row.scope == fork_scope),
+            "fork row missing from sidebar: {:?}",
+            harness.view.sidebar.rows
+        );
+        return;
+    };
+    while harness.view.sidebar.cursor != Some(fork_row_idx) {
+        let before = harness.view.sidebar.cursor;
+        let key = if before.is_some_and(|c| c > fork_row_idx) {
+            Key::Up
+        } else {
+            Key::Down
+        };
+        press(&mut harness, key);
+        assert_ne!(before, harness.view.sidebar.cursor, "sidebar cursor stuck");
+    }
+
+    // Return to the list and select the PR in repository B (`octo/repo-b`).
+    press(&mut harness, Key::Tab);
+    assert!(!harness.view.sidebar.focused);
+    let Some(repo_b_idx) = harness
+        .view
+        .list
+        .rows
+        .iter()
+        .position(|row| row.repo == other_repo)
+    else {
+        assert!(
+            harness
+                .view
+                .list
+                .rows
+                .iter()
+                .any(|row| row.repo == other_repo),
+            "repo B item missing from list: {:?}",
+            harness.view.list.rows
+        );
+        return;
+    };
+    while harness.view.list.selected != Some(repo_b_idx) {
+        let before = harness.view.list.selected;
+        let key = if before.is_some_and(|s| s > repo_b_idx) {
+            Key::Up
+        } else {
+            Key::Down
+        };
+        press(&mut harness, key);
+        assert_ne!(before, harness.view.list.selected, "list selection stuck");
+    }
+
+    // Open the command palette from the list: Toggle upstream must not be offered
+    // and must not mutate fork A's persisted upstream setting.
+    press(&mut harness, Key::Char(':'));
+    match &harness.view.overlay {
+        Some(Overlay::Palette(palette)) => {
+            assert!(
+                !palette
+                    .items
+                    .iter()
+                    .any(|item| item.label.to_lowercase().contains("upstream")),
+                "list palette should not offer sidebar-only upstream toggle: {:?}",
+                palette.items
+            );
+        }
+        other => {
+            assert!(matches!(other, Some(Overlay::Palette(_))), "{other:?}");
+            return;
+        }
+    }
+    for ch in "upstream".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    let effects = harness.key(Key::Enter);
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::StoreUpstreams { .. })),
+        "unexpected upstream store from list palette: {effects:?}"
+    );
+    assert!(store.stored().is_empty(), "{:?}", store.stored());
+    assert_eq!(harness.view.sidebar.rows[fork_row_idx].upstream, None);
+
+    // Close the palette, focus the sidebar (visibly on fork A), and toggle via palette.
+    press(&mut harness, Key::Esc);
+    press(&mut harness, Key::Tab);
+    assert!(harness.view.sidebar.focused);
+    assert_eq!(harness.view.sidebar.cursor, Some(fork_row_idx));
+    press(&mut harness, Key::Char(':'));
+    for ch in "upstream".chars() {
+        press(&mut harness, Key::Char(ch));
+    }
+    match &harness.view.overlay {
+        Some(Overlay::Palette(palette)) => {
+            assert_eq!(palette.items.len(), 1, "{:?}", palette.items);
+            assert_eq!(palette.items[0].shortcut, "u");
+        }
+        other => {
+            assert!(matches!(other, Some(Overlay::Palette(_))), "{other:?}");
+            return;
+        }
+    }
+    let effects = harness.key(Key::Enter);
+    for effect in &effects {
+        harness.perform(effect);
+    }
+    assert_eq!(
+        store.stored(),
+        vec![UpstreamTargets::new([repo_id(fork)])],
+        "sidebar palette should toggle the fork under the sidebar cursor"
+    );
+    assert_eq!(
+        harness.view.sidebar.rows[fork_row_idx].upstream.as_deref(),
+        Some(upstream)
+    );
+}
+
+#[test]
+fn launch_sheet_scroll_clamps_at_bottom_so_single_page_up_moves_back() {
+    let long_prompt = (1..=16)
+        .map(|i| format!("review instruction line {i:02} for {{url}}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut body = String::from("address_review = '''\n");
+    body.push_str(&long_prompt);
+    body.push_str("{review_notes}\n'''\n");
+    let prompts = prompts::parse(std::path::Path::new("prompts.toml"), &body);
+    let mut harness = Harness::new(Ok(launch_config(&[])));
+    harness.app = den::app::App::new(Ok(launch_config(&[]))).with_launch_settings(prompts, None);
+    harness.answer(Ok(observation().build()));
+    harness.start();
+    with_upstream_clone(&harness);
+
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).status, LaunchStatus::Ready);
+
+    let (max_prompt, max_command) =
+        den::ui::launch::scroll_bounds(sheet(&harness), den::layout::TerminalSize::DESIGN);
+    assert!(
+        max_prompt >= 4,
+        "16-line prompt should overflow 12-row viewport: max_prompt={max_prompt}"
+    );
+    assert!(
+        max_command >= 1,
+        "long command with ground rules and 16-line prompt should overflow 8-row viewport: max_command={max_command}"
+    );
+
+    // Press PageDown 5 times past the bottom of both sections.
+    let presses = max_prompt.max(max_command) + 5;
+    for _ in 0..presses {
+        press(&mut harness, Key::PageDown);
+    }
+    assert_eq!(
+        sheet(&harness).prompt_scroll,
+        max_prompt,
+        "prompt_scroll must clamp at bottom without accumulating dead offset"
+    );
+    assert_eq!(
+        sheet(&harness).command_scroll,
+        max_command,
+        "command_scroll must clamp at bottom without accumulating dead offset"
+    );
+
+    // A single PageUp must immediately move both viewports back up by 1.
+    press(&mut harness, Key::PageUp);
+    assert_eq!(sheet(&harness).prompt_scroll, max_prompt - 1);
+    assert_eq!(sheet(&harness).command_scroll, max_command - 1);
 }

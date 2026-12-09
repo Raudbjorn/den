@@ -73,6 +73,7 @@ fn worker() -> (Worker, Sender<()>) {
         jobs: Arc::new(FakeJobs::default()),
         upstreams: Arc::new(FakeUpstreams::default()),
         clock: Arc::new(FixedClock(now())),
+        terminal_control: None,
     };
     (Worker::start(ports), release)
 }

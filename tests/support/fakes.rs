@@ -12,13 +12,14 @@ use den::{
         PathState, RegisteredWorktree, Remote, WindowCommand, WindowMode, Writability,
         workflows::{ClaudeDir, PluginDir, PluginsRead, installed_plugins_file},
     },
-    jobs::{JobRecord, JobStoreError},
+    jobs::{JobOutcome, JobRecord, JobStoreError},
     linear::{HttpReply, LinearRequest, LinearTransport, TransportError as LinearTransportError},
     ports::{
-        Clock, GitHubSource, JobStore, LaunchError, Launcher, LinearIssueRead, LinearIssueRequest,
-        LinearSource, LinearSurvey, LinearSurveyRequest, LinearWriteOutcome, LinearWriter,
-        MemberStatesRead, MemberStatesRequest, ObservationCache, Ports, SurveyFailure,
-        SurveyRequest, UpstreamStore, Workspace, WorkspaceError, WorktreeAdd, WorktreeStart,
+        Clock, GitHubSource, JobStore, KittyWindow, LaunchError, Launcher, LinearIssueRead,
+        LinearIssueRequest, LinearSource, LinearSurvey, LinearSurveyRequest, LinearWriteOutcome,
+        LinearWriter, MemberStatesRead, MemberStatesRequest, ObservationCache, Ports,
+        SurveyFailure, SurveyRequest, TerminalControl, UpstreamStore, Workspace, WorkspaceError,
+        WorktreeAdd, WorktreeStart,
     },
     upstreams::UpstreamStoreError,
 };
@@ -496,6 +497,13 @@ impl FakeWorkspace {
         });
     }
 
+    /// Removes a previously registered worktree from `clone`'s listing (as `git worktree remove` does).
+    pub fn unregister_worktree(&self, clone: &str, path: &str) {
+        self.with_clone(clone, |c| {
+            c.worktrees.retain(|w| w.path != Path::new(path));
+        });
+    }
+
     /// Marks the registered worktree at `path` locked and/or prunable.
     pub fn flag_worktree(&self, clone: &str, path: &str, locked: bool, prunable: bool) {
         self.with_clone(clone, |c| {
@@ -913,11 +921,165 @@ impl Launcher for FakeLauncher {
     }
 }
 
+/// In-memory Kitty remote-control double recording focus, send-text and close
+/// calls and failing closed on stale or missing window ids.
+#[derive(Default)]
+pub struct FakeTerminalControl {
+    windows: Mutex<Vec<KittyWindow>>,
+    window_text: Mutex<BTreeMap<String, String>>,
+    list_error: Mutex<Option<String>>,
+    focused: Mutex<Vec<String>>,
+    sent_text: Mutex<Vec<(String, String)>>,
+    closed: Mutex<Vec<String>>,
+}
+
+impl FakeTerminalControl {
+    pub fn with_windows(windows: Vec<KittyWindow>) -> Self {
+        Self {
+            windows: Mutex::new(windows),
+            ..Self::default()
+        }
+    }
+
+    pub fn set_windows(&self, windows: Vec<KittyWindow>) {
+        *self.windows.lock().unwrap_or_else(|e| e.into_inner()) = windows;
+    }
+
+    pub fn set_window_text(&self, win_id: &str, text: &str) {
+        self.window_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(win_id.to_owned(), text.to_owned());
+    }
+
+    pub fn fail_list(&self, error: &str) {
+        *self.list_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_owned());
+    }
+
+    pub fn focused(&self) -> Vec<String> {
+        self.focused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn sent_text(&self) -> Vec<(String, String)> {
+        self.sent_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn closed(&self) -> Vec<String> {
+        self.closed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn ensure_open(&self, win_id: &str, operation: &str) -> Result<u64, LaunchError> {
+        let windows = self.list_windows().map_err(|e| LaunchError {
+            operation: operation.to_owned(),
+            detail: e.detail,
+        })?;
+        den::launcher::ensure_window_exists_in(&windows, win_id, operation)
+    }
+}
+
+impl TerminalControl for FakeTerminalControl {
+    fn list_windows(&self) -> Result<Vec<KittyWindow>, LaunchError> {
+        if let Some(detail) = self
+            .list_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Err(LaunchError {
+                operation: "list kitty windows".to_owned(),
+                detail,
+            });
+        }
+        Ok(self
+            .windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
+    }
+
+    fn focus_window(&self, win_id: &str) -> Result<(), LaunchError> {
+        let operation = format!("focus kitty window {win_id}");
+        self.ensure_open(win_id, &operation)?;
+        self.focused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(win_id.to_owned());
+        Ok(())
+    }
+
+    fn get_window_text(&self, win_id: &str) -> Result<String, LaunchError> {
+        let operation = format!("read kitty window {win_id}");
+        self.ensure_open(win_id, &operation)?;
+        Ok(self
+            .window_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(win_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn send_text(
+        &self,
+        win_id: &str,
+        expected_session: &str,
+        text: &str,
+    ) -> Result<(), LaunchError> {
+        let operation = format!("send text to kitty window {win_id}");
+        let windows = self.list_windows().map_err(|e| LaunchError {
+            operation: operation.to_owned(),
+            detail: e.detail,
+        })?;
+        let win_num = den::launcher::ensure_window_exists_in(&windows, win_id, &operation)?;
+        let matches_session = windows
+            .iter()
+            .find(|w| w.id == win_num)
+            .is_some_and(|w| den::launcher::window_matches_session(w, expected_session));
+        if !matches_session {
+            return Err(LaunchError {
+                operation,
+                detail: format!(
+                    "kitty window {win_num} is no longer running Claude session {expected_session}"
+                ),
+            });
+        }
+        self.sent_text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((win_id.to_owned(), text.to_owned()));
+        Ok(())
+    }
+
+    fn close_window(&self, win_id: &str) -> Result<(), LaunchError> {
+        let operation = format!("close kitty window {win_id}");
+        let win_num = self.ensure_open(win_id, &operation)?;
+        self.closed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(win_id.to_owned());
+        self.windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|w| w.id != win_num);
+        Ok(())
+    }
+}
+
 /// In-memory Job records.
 #[derive(Default)]
 pub struct FakeJobs {
     records: Mutex<Vec<JobRecord>>,
     load_error: Mutex<Option<JobStoreError>>,
+    next_update_error: Mutex<Option<JobStoreError>>,
 }
 
 impl FakeJobs {
@@ -932,6 +1094,10 @@ impl FakeJobs {
     pub fn fail_load(&self, error: JobStoreError) {
         *self.load_error.lock().expect("lock") = Some(error);
     }
+
+    pub fn fail_next_update_outcome(&self, error: JobStoreError) {
+        *self.next_update_error.lock().expect("lock") = Some(error);
+    }
 }
 
 impl JobStore for FakeJobs {
@@ -945,6 +1111,30 @@ impl JobStore for FakeJobs {
     fn record(&self, job: &JobRecord) -> Result<(), JobStoreError> {
         self.records.lock().expect("lock").push(job.clone());
         Ok(())
+    }
+
+    fn update_outcome(&self, session: &str, outcome: &JobOutcome) -> Result<bool, JobStoreError> {
+        if let Some(error) = self
+            .next_update_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return Err(error);
+        }
+        if let Some(error) = self
+            .load_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Err(error);
+        }
+        let mut records = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(den::jobs::apply_outcome(&mut records, session, outcome))
     }
 }
 
@@ -1086,6 +1276,7 @@ pub fn ports_with_cache(github: Arc<FakeGitHub>, cache: Arc<FakeCache>, now: Tim
         jobs: Arc::new(FakeJobs::default()),
         upstreams: Arc::new(FakeUpstreams::default()),
         clock: Arc::new(FixedClock(now)),
+        terminal_control: None,
     }
 }
 

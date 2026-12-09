@@ -13,7 +13,7 @@
 
 use crate::{
     decide::Decision,
-    domain::{NextStep, RepoId, WorkItemId, WorkItemKind, ids::same_login},
+    domain::{NextStep, RepoId, WaitingOn, WorkItemId, WorkItemKind, ids::same_login},
 };
 use std::{cmp::Reverse, fmt};
 
@@ -176,9 +176,18 @@ pub fn order(mut decisions: Vec<Decision>) -> Vec<Decision> {
     decisions
 }
 
+fn needs_decision_rank(d: &Decision) -> u8 {
+    if d.waiting_on == WaitingOn::Me && d.has_needs_decision {
+        0
+    } else {
+        1
+    }
+}
+
 fn sort_key(d: &Decision) -> impl Ord + '_ {
     (
         d.waiting_on,
+        needs_decision_rank(d),
         kind_rank(d.next_step, d.item.id.kind()),
         // Only Starts carry one, so it orders Starts among themselves and
         // leaves every other kind to the update time.

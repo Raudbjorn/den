@@ -1,13 +1,15 @@
 //! Effects: what the App asks the ports to do. The App never does I/O itself.
 
-use super::event::{LaunchId, SurveyId};
+use super::event::{LaunchId, SteeringId, SurveyId};
 use crate::{
     cache::CachedObservation,
     domain::facts::LinearState,
     domain::{UpstreamTargets, WorkItemId},
     handoff::{InspectRequest, LaunchPlan, ReopenPlan},
+    jobs::JobOutcome,
     ports::{LinearIssueRequest, LinearSurveyRequest, MemberStatesRequest, SurveyRequest},
 };
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
@@ -61,9 +63,27 @@ pub enum Effect {
     /// Check every recorded Job's worktree (reads only, bounded; #14);
     /// answered by `Event::JobsChecked`.
     CheckJobs,
+    /// Record an observed outcome on a Job record (`jobs.json`, format 6).
+    RecordJobOutcome {
+        session: String,
+        outcome: JobOutcome,
+    },
     /// Open a Live Job's window again, resuming its session (#14); answered by
     /// `Event::LaunchFinished`.
     Reopen { id: LaunchId, plan: Box<ReopenPlan> },
+    /// Focus the open Kitty window matching a Live Job; answered by
+    /// `Event::Notice` when no window matches or Kitty remote control is
+    /// unavailable.
+    FocusJobWindow { session: String, worktree: PathBuf },
+    /// Send `text` to the open Kitty window matching a Live Job via bracketed
+    /// paste (emitted by `s` steer on a Live Job sheet); answered by
+    /// `Event::SteeringFinished` with the same `id`.
+    SendJobText {
+        id: SteeringId,
+        session: String,
+        worktree: PathBuf,
+        text: String,
+    },
     /// Put `text` (a needs-decision Point's answering marker line, #77) on the
     /// clipboard for `item`; answered by `Event::Copied`. den posts nothing.
     CopyToClipboard { item: WorkItemId, text: String },
