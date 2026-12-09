@@ -169,16 +169,28 @@ pub fn classify(
 }
 
 /// The newest record per Work Item and worktree, newest first.
+///
+/// A competing `Failed` launch attempt on the same `(subject, worktree)` never
+/// supersedes a non-`Failed` Job record (e.g. when a second `den` process raced
+/// on `add_worktree` while the first process's Job is still running).
 fn latest(jobs: &[JobRecord]) -> Vec<&JobRecord> {
-    let mut sorted: Vec<&JobRecord> = jobs.iter().collect();
-    // Stable: among equal times the later record (appended last) wins.
+    let mut sorted: Vec<(usize, &JobRecord)> = jobs.iter().enumerate().collect();
+    // Stable: among equal times and tiers, the later record (appended last) wins.
     sorted.reverse();
-    sorted.sort_by_key(|job| std::cmp::Reverse(job.launched_at));
+    sorted.sort_by_key(|(_, job)| {
+        let is_failed = job
+            .outcome
+            .as_ref()
+            .is_some_and(|o| o.kind == JobOutcomeKind::Failed);
+        (is_failed, std::cmp::Reverse(job.launched_at))
+    });
     let mut seen = BTreeSet::new();
-    sorted
+    let mut picked: Vec<(usize, &JobRecord)> = sorted
         .into_iter()
-        .filter(|job| seen.insert((job.subject.folded(), job.worktree.clone())))
-        .collect()
+        .filter(|(_, job)| seen.insert((job.subject.folded(), job.worktree.clone())))
+        .collect();
+    picked.sort_by_key(|(idx, job)| (std::cmp::Reverse(job.launched_at), std::cmp::Reverse(*idx)));
+    picked.into_iter().map(|(_, job)| job).collect()
 }
 
 /// Claude Code's flags that name a session in a command line: den starts
@@ -225,10 +237,14 @@ pub fn activity(session: &str, sessions: &Result<BTreeSet<String>, String>) -> S
 pub fn check_jobs(jobs: &[JobRecord], workspace: &dyn Workspace, budget: Duration) -> JobsCheck {
     let mut indexed: Vec<(usize, &JobRecord)> = latest(jobs).into_iter().enumerate().collect();
     let not_checked = indexed.len().saturating_sub(MAX_JOBS_CHECKED);
-    // Prioritize unresolved Jobs (`None` or `NeedsHuman`) ahead of ended
-    // history before applying `MAX_JOBS_CHECKED` and the time budget so ended
-    // history never evicts active Live Jobs.
-    indexed.sort_by_key(|(_, job)| job.outcome.as_ref().is_some_and(|o| o.kind.is_ended()));
+    // Three-tier priority before `MAX_JOBS_CHECKED` and the time budget:
+    // 0 = active (`None` | `NeedsHuman`), 1 = reconcilable (`Abandoned`),
+    // 2 = immutable final history (`Merged` | `Closed` | `Failed`).
+    indexed.sort_by_key(|(_, job)| match job.outcome.as_ref().map(|o| o.kind) {
+        None | Some(JobOutcomeKind::NeedsHuman) => 0u8,
+        Some(JobOutcomeKind::Abandoned) => 1u8,
+        Some(JobOutcomeKind::Merged | JobOutcomeKind::Closed | JobOutcomeKind::Failed) => 2u8,
+    });
     let started = Instant::now();
     let mut listings: BTreeMap<PathBuf, Result<Vec<RegisteredWorktree>, String>> = BTreeMap::new();
     let mut checked: Vec<(usize, JobCheck)> = indexed

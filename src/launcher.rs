@@ -718,11 +718,21 @@ impl KittyControl {
     }
 
     /// Submits already-pasted input in `win_id` by sending a carriage return
-    /// after verifying the window still exists and is not `den`'s own window.
-    /// Used as a safe recovery action when paste succeeded without submit.
-    pub fn submit_window(&self, win_id: &str) -> Result<(), LaunchError> {
+    /// after verifying the window still exists, is not `den`'s own window, and
+    /// is still running `expected_session`. Used as a safe recovery action when
+    /// paste succeeded without submit.
+    pub fn submit_window(&self, win_id: &str, expected_session: &str) -> Result<(), LaunchError> {
         let operation = format!("submit text in kitty window {win_id}");
-        let win_num = self.ensure_window_exists(win_id, &operation, true)?;
+        let entry = self.ensure_window_exists_entry(win_id, &operation, true)?;
+        let win_num = entry.window.id;
+        if !window_matches_session(&entry.window, expected_session) {
+            return Err(LaunchError {
+                operation,
+                detail: format!(
+                    "kitty window {win_num} is no longer running Claude session {expected_session}"
+                ),
+            });
+        }
         self.send_submit_cr(win_num, &operation)
     }
 

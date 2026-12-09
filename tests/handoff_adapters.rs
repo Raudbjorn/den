@@ -1952,11 +1952,11 @@ esac
         err.detail
     );
 
-    // 3. Safe recovery: submit_window sends only `\r` without re-pasting text.
+    // 3. Safe recovery: submit_window requires the expected Claude session and sends only `\r`.
     std::fs::write(&log_file, "")?;
     std::fs::write(&ls_count, "0")?;
     std::fs::write(&mode_file, "ok")?;
-    ctrl.submit_window("20")?;
+    ctrl.submit_window("20", "app-pr7")?;
     let recovery_log = std::fs::read_to_string(&log_file)?;
     assert!(
         !recovery_log.contains("--bracketed-paste"),
@@ -1969,6 +1969,25 @@ esac
     assert!(
         recovery_log.contains("STDIN:\r\n"),
         "submit_window must send only CR: {recovery_log:?}"
+    );
+
+    // 4. Recovery refuses to submit `\r` when the window is no longer running the expected session.
+    std::fs::write(&log_file, "")?;
+    std::fs::write(&ls_count, "0")?;
+    let Err(mismatch) = ctrl.submit_window("20", "other-session") else {
+        return Err("expected session mismatch refusal on submit_window".into());
+    };
+    assert!(
+        mismatch
+            .detail
+            .contains("is no longer running Claude session other-session"),
+        "unexpected mismatch detail: {}",
+        mismatch.detail
+    );
+    let mismatch_log = std::fs::read_to_string(&log_file)?;
+    assert!(
+        !mismatch_log.contains("send-text"),
+        "submit_window must not send CR on session mismatch: {mismatch_log}"
     );
     Ok(())
 }

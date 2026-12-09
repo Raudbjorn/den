@@ -3483,3 +3483,85 @@ fn pre_delivery_steering_failure_while_editing_restores_into_empty_editor_or_pre
         messages(sheet(&harness))
     );
 }
+
+#[test]
+fn check_jobs_prioritizes_abandoned_ahead_of_final_history_under_200_cap()
+-> Result<(), Box<dyn std::error::Error>> {
+    use den::handoff::live::{MAX_JOBS_CHECKED, check_jobs};
+    let harness = harness_with(|_| {});
+    let base_ts = now();
+    let mut abandoned = job(1);
+    abandoned.launched_at = base_ts;
+    abandoned.outcome = Some(JobOutcome {
+        kind: JobOutcomeKind::Abandoned,
+        recorded_at: base_ts,
+        detail: Some("worktree gone while PR looked open".to_owned()),
+    });
+
+    let mut all_jobs = vec![abandoned];
+    for i in 0..MAX_JOBS_CHECKED {
+        let n = 100 + i as u64;
+        let ts = base_ts.checked_add(jiff::SignedDuration::from_secs(10 + i as i64))?;
+        let mut rec = job(n);
+        rec.launched_at = ts;
+        rec.outcome = Some(JobOutcome {
+            kind: JobOutcomeKind::Merged,
+            recorded_at: ts,
+            detail: Some("merged".to_owned()),
+        });
+        all_jobs.push(rec);
+    }
+
+    let result = check_jobs(
+        &all_jobs,
+        harness.workspace.as_ref(),
+        std::time::Duration::from_secs(10),
+    );
+    assert_eq!(result.checks.len(), MAX_JOBS_CHECKED);
+    assert_eq!(result.not_checked, 1);
+    assert!(
+        result
+            .checks
+            .iter()
+            .any(|c| c.job.session == "app-pr1-address-review"),
+        "older Abandoned Job must be checked ahead of 200 newer Merged records so it can reconcile"
+    );
+    Ok(())
+}
+
+#[test]
+fn competing_failed_launch_does_not_hide_running_job_for_same_worktree()
+-> Result<(), Box<dyn std::error::Error>> {
+    use den::handoff::live::check_jobs;
+    let t_live = now();
+    let t_failed = t_live.checked_add(jiff::SignedDuration::from_secs(1))?;
+
+    let mut running = job(7);
+    running.launched_at = t_live;
+    running.outcome = None;
+
+    let mut competing_fail = job(7);
+    competing_fail.launched_at = t_failed;
+    competing_fail.outcome = Some(JobOutcome {
+        kind: JobOutcomeKind::Failed,
+        recorded_at: t_failed,
+        detail: Some("could not add worktree: already exists".to_owned()),
+    });
+
+    let harness = harness_with(|h| {
+        worktree_in_use(h, 7);
+    });
+    let result = check_jobs(
+        &[running, competing_fail],
+        harness.workspace.as_ref(),
+        std::time::Duration::from_secs(10),
+    );
+    assert_eq!(result.checks.len(), 1);
+    assert!(
+        result.checks[0].is_live(),
+        "running Job must stay live despite newer competing Failed attempt"
+    );
+    assert_eq!(result.checks[0].job.launched_at, t_live);
+    assert_eq!(result.checks[0].job.outcome, None);
+    Ok(())
+}
