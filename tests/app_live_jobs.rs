@@ -147,6 +147,9 @@ fn select(harness: &mut Harness, n: u64) {
 }
 
 fn press(harness: &mut Harness, key: Key) {
+    // #104 confirmations re-read; these fixtures stay stable unless a reply is queued.
+    harness.github.repeat_last_answer();
+    harness.linear.repeat_last_answer();
     harness.settle(Event::Key(key));
 }
 
@@ -983,7 +986,12 @@ fn rejected_inspections_launches_and_reopens_leave_the_pending_state() {
         if reopen {
             press(&mut harness, Key::Char('o'));
         }
-        let effects = harness.send(Event::Key(Key::Enter));
+        let checks = harness.send(Event::Key(Key::Enter));
+        // #104 emits the launch only after the confirmation reads finish.
+        let effects: Vec<_> = checks
+            .iter()
+            .flat_map(|effect| harness.perform(effect))
+            .collect();
         let launch = effects
             .into_iter()
             .find(|e| matches!(e, Effect::Launch { .. } | Effect::Reopen { .. }))

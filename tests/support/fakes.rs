@@ -26,7 +26,10 @@ use jiff::Timestamp;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 type SurveyOutcome = Result<Observation, SurveyFailure>;
@@ -36,12 +39,19 @@ type SurveyOutcome = Result<Observation, SurveyFailure>;
 #[derive(Default)]
 pub struct FakeGitHub {
     answers: Mutex<VecDeque<SurveyOutcome>>,
+    last_answer: Mutex<Option<SurveyOutcome>>,
+    repeat_last: AtomicBool,
     requests: Mutex<Vec<SurveyRequest>>,
     member_answers: Mutex<VecDeque<MemberStatesRead>>,
     member_requests: Mutex<Vec<MemberStatesRequest>>,
 }
 
 impl FakeGitHub {
+    /// Stable service fixture: explicit queued replies still take precedence.
+    pub fn repeat_last_answer(&self) {
+        self.repeat_last.store(true, Ordering::Relaxed);
+    }
+
     pub fn answering(answers: impl IntoIterator<Item = SurveyOutcome>) -> Self {
         Self {
             answers: Mutex::new(answers.into_iter().collect()),
@@ -69,15 +79,19 @@ impl FakeGitHub {
 impl GitHubSource for FakeGitHub {
     fn survey(&self, request: &SurveyRequest) -> SurveyOutcome {
         self.requests.lock().expect("lock").push(request.clone());
-        self.answers
-            .lock()
-            .expect("lock")
-            .pop_front()
-            .unwrap_or_else(|| {
-                Err(SurveyFailure::Interrupted {
-                    detail: "the fake GitHub source has no more answers".to_owned(),
-                })
-            })
+        let answer = self.answers.lock().expect("lock").pop_front();
+        if let Some(answer) = answer {
+            *self.last_answer.lock().expect("lock") = Some(answer.clone());
+            return answer;
+        }
+        if self.repeat_last.load(Ordering::Relaxed)
+            && let Some(answer) = self.last_answer.lock().expect("lock").clone()
+        {
+            return answer;
+        }
+        Err(SurveyFailure::Interrupted {
+            detail: "the fake GitHub source has no more answers".to_owned(),
+        })
     }
 
     /// The next queued answer; without one, every Owner asked about failed.
@@ -121,12 +135,19 @@ impl GitHubSource for FakeGitHub {
 #[derive(Default)]
 pub struct FakeLinear {
     answers: Mutex<VecDeque<LinearSurvey>>,
+    last_answer: Mutex<Option<LinearSurvey>>,
+    repeat_last: AtomicBool,
     requests: Mutex<Vec<LinearSurveyRequest>>,
     rereads: Mutex<VecDeque<LinearIssueRead>>,
     reread_requests: Mutex<Vec<LinearIssueRequest>>,
 }
 
 impl FakeLinear {
+    /// Stable service fixture: explicit queued replies still take precedence.
+    pub fn repeat_last_answer(&self) {
+        self.repeat_last.store(true, Ordering::Relaxed);
+    }
+
     pub fn push_answer(&self, answer: LinearSurvey) {
         self.answers.lock().expect("lock").push_back(answer);
     }
@@ -149,11 +170,17 @@ impl FakeLinear {
 impl LinearSource for FakeLinear {
     fn survey(&self, request: &LinearSurveyRequest) -> LinearSurvey {
         self.requests.lock().expect("lock").push(request.clone());
-        self.answers
-            .lock()
-            .expect("lock")
-            .pop_front()
-            .unwrap_or_default()
+        let answer = self.answers.lock().expect("lock").pop_front();
+        if let Some(answer) = answer {
+            *self.last_answer.lock().expect("lock") = Some(answer.clone());
+            return answer;
+        }
+        if self.repeat_last.load(Ordering::Relaxed)
+            && let Some(answer) = self.last_answer.lock().expect("lock").clone()
+        {
+            return answer;
+        }
+        LinearSurvey::default()
     }
 
     fn read_issue(&self, request: &LinearIssueRequest) -> LinearIssueRead {

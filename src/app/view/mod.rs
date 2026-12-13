@@ -74,7 +74,9 @@ pub fn build(state: &State<'_>) -> ViewModel {
         detail: detail::build(state),
         overlay: state.overlay.map(|overlay| match overlay {
             OverlayState::DetailSheet => Overlay::DetailSheet,
-            OverlayState::Launch(sheet) => Overlay::LaunchSheet(Box::new(launch::build(sheet))),
+            OverlayState::Launch(sheet) => {
+                Overlay::LaunchSheet(Box::new(launch::build(sheet, state.now)))
+            }
             OverlayState::Release(sheet) => {
                 Overlay::LaunchSheet(Box::new(launch::build_release(sheet)))
             }

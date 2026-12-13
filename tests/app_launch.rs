@@ -90,6 +90,9 @@ fn sheet(harness: &Harness) -> &LaunchSheet {
 }
 
 fn press(harness: &mut Harness, key: Key) {
+    // #104 confirmations re-read; these fixtures stay stable unless a reply is queued.
+    harness.github.repeat_last_answer();
+    harness.linear.repeat_last_answer();
     harness.settle(den::app::Event::Key(key));
 }
 
@@ -366,6 +369,11 @@ fn a_pr_head_that_moved_between_sheet_and_launch_asks_again_then_launches_on_the
     assert!(harness.workspace.calls().is_empty(), "nothing was done");
     assert!(harness.launcher.windows().is_empty());
 
+    // #104 reconfirms from a fresh PR head, not a cached accepted-head override.
+    let mut fresh = observation().build();
+    fresh.pull_requests[0].head_commit = MOVED_HEAD.to_owned();
+    fresh.pull_requests[0].details.as_mut().unwrap().head_commit = Some(MOVED_HEAD.to_owned());
+    harness.answer(Ok(fresh));
     press(&mut harness, Key::Enter);
     let plans = launch_plans(&harness);
     assert_eq!(

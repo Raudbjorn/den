@@ -161,6 +161,25 @@ GitHub stays read-only for den (ADR-0002). Linear writes stay as ADR-0004 allows
   - new `merge_method`: `squash`, `merge` or `rebase`, or absent.
 - Config errors carry the file and line, as every config error does.
 
+### Job confirmation (ADR-0014; #104)
+
+- Enter on every ready Job or reopen sheet starts a fresh read of its required
+  sources, regardless of age. Reuse Land's GitHub/Linear/member confirmation
+  round; the source-by-subject contract is in
+  [ADR-0014](../adr/0014-every-job-confirmation-re-reads-its-sources.md).
+- Failed, incomplete, missing or cancelled required reads launch nothing. Name
+  the source, keep the sheet retryable with Enter and cancellable with Escape.
+  An earlier in-flight read cannot authorize a new confirmation.
+- Replan after reads; changed kind, mode, trust, prompt, reviewers, members or
+  heads display the new plan and ask again. A reopen resumes its recorded Job
+  and rechecks current settings trust. Keep executor head checks, merge pins and
+  the existing Linear pre-write reread.
+- Every launch sheet adds AGE for the displayed plan's oldest required facts.
+  Preserve carried ages and the old plan's age after an unsuccessful read.
+- This confirms the maintainer's 2026-11-22 #104 decision; it supersedes the earlier
+  displayed-facts proposal. No periodic-survey feature, age threshold or native
+  remote write is added.
+
 ### Job command (ADR-0007, ADR-0008)
 
 - The command builder that the launch sheet, the Launcher, the clipboard and `den --launch` all use gains two inputs:
@@ -295,6 +314,10 @@ Tests go through milestone 3's seams: `decide`, the App with fake ports, and ren
   - the rules naming only the Job's own PR, every member for a Land Job, and no PR for a Job without one;
   - ask-first for Merge and Add screenshots;
   - an old Merge record reopening ask-first.
+- Confirmation: unchanged coding and coordination Jobs still re-read; changed
+  Next Step/head asks again; required failures, missing coverage and cancellation
+  prevent launch; unrelated Linear failures do not; AGE follows the shown facts.
+  Preserve Land member/reopen, upstream, permission and Linear write-order cases.
 - Rendered prompts:
   - `{head}`, `{merge_method}` set and unset, `{resolutions}` for a PR and for each Land member, with each viewer marker's summary and none for a legacy-prefix marker;
   - `{review_notes}` with URLs and ids and no body text;

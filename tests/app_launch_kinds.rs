@@ -53,9 +53,10 @@ fn launch_config() -> Config {
 
 /// octo/app with an Issue to Implement, an Issue to Triage, a Branch to open
 /// a PR for, and a failed default-branch Run.
+// #104 requires complete Branch/Run sources before a Job can launch.
 fn observation() -> ObservationBuilder {
     ObservationBuilder::new()
-        .owner("octo")
+        .fully_read_owner("octo")
         .repo("octo/app")
         .issue(
             issue("octo/app", 9)
@@ -94,6 +95,9 @@ fn with_clone(harness: &Harness) {
 }
 
 fn press(harness: &mut Harness, key: Key) {
+    // #104 confirmations re-read; these fixtures stay stable unless a reply is queued.
+    harness.github.repeat_last_answer();
+    harness.linear.repeat_last_answer();
     harness.settle(Event::Key(key));
 }
 
@@ -422,7 +426,7 @@ fn a_default_branch_that_moved_between_sheet_and_launch_asks_again() {
 fn an_empty_repo_has_no_default_branch_to_start_from() {
     let mut harness = started(
         ObservationBuilder::new()
-            .owner("octo")
+            .fully_read_owner("octo")
             .with_repo(Repo {
                 id: repo_id("octo/app"),
                 url: URL.to_owned(),
@@ -657,7 +661,7 @@ fn a_repo_den_cannot_reach_to_clone_is_refused_at_the_sheet() {
 fn a_pr_with_no_main_clone_is_cloned_too_and_starts_on_its_head() {
     let mut harness = started(
         ObservationBuilder::new()
-            .owner("octo")
+            .fully_read_owner("octo")
             .repo("octo/app")
             .pull_request(
                 support::build::pr("octo/app", 7)
@@ -696,7 +700,7 @@ fn a_pr_with_no_main_clone_is_cloned_too_and_starts_on_its_head() {
 /// whose new branches would both be `fix-ci_ci`.
 fn two_ci_workflows() -> Observation {
     ObservationBuilder::new()
-        .owner("octo")
+        .fully_read_owner("octo")
         .repo("octo/app")
         .run(run("octo/app", "ci.yml", 41).named("CI").failed().by(ME))
         .run(
@@ -924,7 +928,7 @@ fn the_prompts_file_overrides_the_defaults_for_issues_branches_and_runs() {
 fn an_issue_branch_name_from_a_hostile_or_long_title_is_whole_safe_words() {
     let mut harness = started(
         ObservationBuilder::new()
-            .owner("octo")
+            .fully_read_owner("octo")
             .repo("octo/app")
             .issue(
                 issue("octo/app", 13)

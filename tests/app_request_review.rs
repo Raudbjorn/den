@@ -84,6 +84,24 @@ fn started_with_prompts(
     prompts: Result<Prompts, prompts::PromptsError>,
 ) -> Harness {
     let mut harness = Harness::new(Ok(config.clone()));
+    // #104 also refreshes potential Linear attachments for a Workflow PR.
+    let mut linear = den::ports::LinearSurvey::default();
+    for workflow in &config.linear {
+        linear.part.viewers.push(support::build::linear_viewer(
+            &workflow.owner,
+            &workflow.workspace,
+        ));
+        for kind in workflow.linear_sources() {
+            linear.coverage.record(
+                den::domain::Source::Owner {
+                    owner: workflow.owner.clone(),
+                    kind: den::domain::SourceKind::Linear(kind),
+                },
+                den::domain::SourceState::Complete,
+            );
+        }
+    }
+    harness.linear.push_answer(linear);
     harness.app = den::app::App::new(Ok(config)).with_launch_settings(prompts, None);
     harness
         .workspace
@@ -159,6 +177,9 @@ fn land(harness: &mut Harness, survey: &[Effect]) {
 }
 
 fn press(harness: &mut Harness, key: Key) {
+    // #104 confirmations re-read; these fixtures stay stable unless a reply is queued.
+    harness.github.repeat_last_answer();
+    harness.linear.repeat_last_answer();
     harness.settle(Event::Key(key));
 }
 

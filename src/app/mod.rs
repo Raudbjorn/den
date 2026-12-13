@@ -270,7 +270,7 @@ impl App {
             Event::UpstreamsStored { outcome } => self.upstreams_stored(outcome),
             Event::Copied { item, outcome } => self.copy_finished(item, outcome),
         };
-        effects.extend(self.finish_land_check());
+        effects.extend(self.finish_job_check());
         (self.view(), effects)
     }
 

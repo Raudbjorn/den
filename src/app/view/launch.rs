@@ -23,7 +23,7 @@ const RELEASE_LABEL: &str = "M A R K   F O R   R E L E A S E";
 /// Said on every sheet that writes to Linear: Linear has no compare-and-set.
 const NO_COMPARE_AND_SET: &str = "den re-reads the issue just before writing, but Linear has no compare-and-set: someone may change it in between, and den shows what Linear returns";
 
-pub fn build(sheet: &Sheet) -> LaunchSheet {
+pub fn build(sheet: &Sheet, now: Option<jiff::Timestamp>) -> LaunchSheet {
     let mut view = LaunchSheet {
         label: LABEL.to_owned(),
         reference: sheet.reference.clone(),
@@ -172,9 +172,29 @@ pub fn build(sheet: &Sheet) -> LaunchSheet {
     if let Some(notice) = &sheet.notice {
         view.messages.push(message(notice, Tone::Caution));
     }
-    if sheet.land_check.is_some() {
+    view.fields.insert(
+        0,
+        field(
+            "AGE",
+            sheet.observed_at.map_or_else(
+                || "unknown".to_owned(),
+                |at| {
+                    format!(
+                        "{}, {}",
+                        super::format::ago(now, at),
+                        super::format::clock_time(at)
+                    )
+                },
+            ),
+            Some(
+                "Age of the displayed plan's facts; Enter reads again before launching".to_owned(),
+            ),
+            Tone::Plain,
+        ),
+    );
+    if sheet.confirmation.is_some() {
         view.status = LaunchStatus::Inspecting;
-        view.headline = "Checking current Land membership and member heads; esc cancels".to_owned();
+        view.headline = "Reading current Job sources before launch; esc cancels".to_owned();
     }
     view
 }

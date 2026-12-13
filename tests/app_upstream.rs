@@ -57,7 +57,7 @@ fn config() -> Config {
 /// fork compared against the fork's own default branch.
 fn forked() -> Observation {
     ObservationBuilder::new()
-        .owner("octo")
+        .fully_read_owner("octo")
         .fork(FORK, Some(UPSTREAM))
         .repo("octo/lib")
         .pull_request(pr(FORK, 7).author(ME).changes_requested())
@@ -126,6 +126,9 @@ fn open_sheet(harness: &mut Harness, reference: &str) {
 }
 
 fn press(harness: &mut Harness, key: Key) {
+    // #104 confirmations re-read; these fixtures stay stable unless a reply is queued.
+    harness.github.repeat_last_answer();
+    harness.linear.repeat_last_answer();
     harness.settle(Event::Key(key));
 }
 
@@ -467,7 +470,7 @@ fn a_branch_sheet_starts_on_the_fork_and_an_upstream_target_for_it_is_refused() 
     // refresh (#13), so this one is compared against the Upstream's default
     // branch, as a survey with the fork set to Upstream does.
     let observation = ObservationBuilder::new()
-        .owner("octo")
+        .fully_read_owner("octo")
         .fork(FORK, Some(UPSTREAM))
         .branch(
             branch(FORK, "my-fix")
@@ -548,7 +551,7 @@ fn u_on_a_repo_that_is_not_a_fork_changes_nothing() {
 
     // On a non-fork's launch sheet, `u` changes nothing but says why.
     let plain = ObservationBuilder::new()
-        .owner("octo")
+        .fully_read_owner("octo")
         .repo("octo/lib")
         .pull_request(pr("octo/lib", 3).author(ME).changes_requested())
         .build();
@@ -581,7 +584,7 @@ fn u_on_a_repo_that_is_not_a_fork_changes_nothing() {
 fn a_cross_repo_pr_head_is_fetched_by_its_pr_ref_from_the_target_repos_remote() {
     let store = Arc::new(FakeUpstreams::default());
     let observation = ObservationBuilder::new()
-        .owner("octo")
+        .fully_read_owner("octo")
         .repo("octo/app")
         .pull_request(
             pr("octo/app", 7)
@@ -650,7 +653,7 @@ fn a_cross_repo_pr_head_with_no_main_clone_is_cloned_then_fetched_by_its_pr_ref(
     // anything is cloned, then fetched from the new clone's `origin`.
     let store = Arc::new(FakeUpstreams::default());
     let observation = ObservationBuilder::new()
-        .owner("octo")
+        .fully_read_owner("octo")
         .repo("octo/app")
         .pull_request(
             pr("octo/app", 7)
@@ -698,7 +701,7 @@ fn a_cross_repo_pr_head_with_no_main_clone_is_cloned_then_fetched_by_its_pr_ref(
 /// in someone's fork.
 fn cross_repo_pr(head: &str) -> Observation {
     ObservationBuilder::new()
-        .owner("octo")
+        .fully_read_owner("octo")
         .repo("octo/app")
         .pull_request(
             pr("octo/app", 7)
@@ -837,7 +840,7 @@ fn a_cross_repo_head_named_like_the_default_branch_is_renamed_in_a_clone_den_mak
 fn a_cross_repo_pr_ref_missing_from_the_target_remote_refuses_at_launch_doing_nothing() {
     let store = Arc::new(FakeUpstreams::default());
     let observation = ObservationBuilder::new()
-        .owner("octo")
+        .fully_read_owner("octo")
         .repo("octo/app")
         .pull_request(
             pr("octo/app", 7)
@@ -901,7 +904,7 @@ fn switching_the_target_puts_the_forks_branches_on_hold_until_a_refresh_compares
     // The refresh asks GitHub to compare against the Upstream, and the answer
     // (compared there) gives the Branch its Next Step back.
     let compared_upstream = ObservationBuilder::new()
-        .owner("octo")
+        .fully_read_owner("octo")
         .fork(FORK, Some(UPSTREAM))
         .repo("octo/lib")
         .branch(
@@ -921,7 +924,7 @@ fn switching_the_target_puts_the_forks_branches_on_hold_until_a_refresh_compares
 fn a_fork_whose_upstream_den_cannot_see_is_not_switched() {
     let store = Arc::new(FakeUpstreams::default());
     let observation = ObservationBuilder::new()
-        .owner("octo")
+        .fully_read_owner("octo")
         .fork(FORK, None)
         .build();
     let mut harness = started_with(&store, observation);
@@ -1066,7 +1069,7 @@ fn starting_fresh_beside_a_live_job_keeps_the_sheets_upstream_target() {
     // Upstream's default branch.
     let store = Arc::new(FakeUpstreams::holding(targets(&[FORK])));
     let observation = ObservationBuilder::new()
-        .owner("octo")
+        .fully_read_owner("octo")
         .fork(FORK, Some(UPSTREAM))
         .issue(issue(FORK, 9).assignee(ME).label("feature"))
         .build();
@@ -1118,7 +1121,7 @@ fn an_upstream_job_remains_reopenable_when_only_the_forks_owner_is_watched() {
             issue
         };
         ObservationBuilder::new()
-            .owner("octo")
+            .fully_read_owner("octo")
             .fork(FORK, Some(UPSTREAM))
             .issue(issue)
             .build()
@@ -1191,7 +1194,7 @@ fn rejected_upstream_saves_are_visible_and_rejected_surveys_can_be_retried() {
 fn differently_cased_head_repository_still_tracks_the_same_repository_branch() {
     let store = Arc::new(FakeUpstreams::default());
     let observed = ObservationBuilder::new()
-        .owner("octo")
+        .fully_read_owner("octo")
         .repo(FORK)
         .pull_request(
             pr(FORK, 7)

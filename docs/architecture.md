@@ -272,14 +272,18 @@ field leaves the empty policy one that changes nothing.
 | #74 Parked Linear Issues (done) | `config/linear.rs`: `parked_states` (a list of state names, each validated like the other state settings, duplicates refused ignoring case; empty by default) joins `LinearWorkflow::state_names` as `parked_states`, so the team-states source checks each against Linear like `in_progress_state` and `release_state` and turns on for a workflow that names only parked states. `LinearWorkflowPolicy.parked_states` + `is_parked_state` (ignoring case, as `is_release_state`); empty in the empty policy. `decide/linear_issue.rs`: `by_assignment` checks it first, so it runs after every Landing Group rule and before Implement and Start: no Next Step, "parked in <state>", Waiting On nobody. Tests: `tests/decide_parked.rs`, `tests/config.rs`, `tests/linear_start_source.rs`. |
 | #79 Add screenshots | `[repos."OWNER/REPO"] screenshots = true` (`Config.screenshot_repos`, `Policies::requires_screenshots`; `skip` accepts "Add screenshots"). `SurveyRequest.screenshot_repos`: the PR queries take `$bodies` (`body @include(if: $bodies)`, true only for an Owner with such a Repo), and `PrNode::into_fact` turns a body into `PullRequest.screenshots` (`domain/facts/screenshots.rs`: `Screenshots::{Present, NoVisualChange, Missing, NotRead}`, `from_body` ignoring HTML comments) for those Repos only, then drops it, so no body reaches the cache or a prompt; `#[serde(default)]` loads older caches as `NotRead`, so `CACHE_FORMAT` is unchanged. `decide/pull_request.rs`: `NextStep::AddScreenshots` for the viewer's own PR with `Missing`, after Address review and before Review/Request review; `Missing` (or `NotRead`, as unknown) is also a Merge blocker, so a `skip` never unblocks Merge. Its Job: `job_permission_mode` approval-required, but `handoff::coordinates` is false (it is not a Coordination Job), so project settings stay loaded on the viewer's own head and the push line is kept; prompt kind `add_screenshots` (`DEFAULT_ADD_SCREENSHOTS`, generic; den ships no uploader); `ground_rules::changes_code` is true, so it gets the coding Ground Rules (#71). Tests: `tests/decide_screenshots.rs`, `app_add_screenshots.rs`, `config.rs`, `github_pull_request_facts.rs`. |
 
-### Land confirmation freshness (issue #30, story 74)
+### Job confirmation freshness (#104; Land story 74)
 
-Enter on a ready Land sheet starts a fresh survey round through the existing
-GitHub and Linear read ports. It waits for both sources and any follow-up member
-state reads before replanning; earlier in-flight surveys cannot authorize the
-launch. Failed or incomplete relevant reads leave the sheet retryable. Changes
-to landed members, their heads, held members or the first target require renewed
-confirmation. Escape cancels the pending launch even when reads finish later.
-The executor still checks heads immediately before workspace effects. These
-reads are not an atomic service transaction: later changes can still race them.
-Regression coverage lives in `tests/app_land_job.rs`.
+`app/launch/confirmation.rs` generalizes Land's confirmation round to every Job
+and reopen. Enter starts the existing GitHub/Linear reads, waits for follow-up
+member reads, checks the Job's explicit required source set, then replans. Earlier
+in-flight rounds cannot authorize a launch. Incomplete required reads leave the
+sheet retryable; unrelated Workflow failures do not block GitHub-only Jobs.
+`what_changed`/`ask_again` compare the plan, including coding heads. Escape
+cancels even when reads finish later. Reopens retain their recorded Job and
+recheck settings trust. A sheet-local timestamp supplies AGE without making a
+failed refresh look fresh. No new port, adapter, configuration or persisted state
+is introduced; [ADR-0014](adr/0014-every-job-confirmation-re-reads-its-sources.md)
+names required sources and limits. Executor head checks and Linear pre-write
+rereads still run; this is not an atomic service transaction. Tests:
+`app_job_confirmation.rs`, `app_land_job.rs` and the existing launch/reopen suites.

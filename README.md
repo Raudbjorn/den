@@ -185,7 +185,7 @@ proof that a Next Step is safe. Press `r` to survey again.
 | Enter in a narrow list | Open the detail sheet |
 | c | Inspect and preview the selected Work Item's Job |
 | e in a ready launch sheet | Edit its prompt; Enter or Esc finishes editing |
-| Enter in a ready launch sheet | Confirm the launch |
+| Enter in a ready launch sheet | Read current sources, then confirm the Job |
 | Esc | Close/cancel a sheet or return from the sidebar |
 | r | Refresh the survey |
 | q / Ctrl-C | Quit (open sheets can claim their own keys) |
@@ -194,6 +194,12 @@ The footer shows keys appropriate to the current sheet. Read the target Repo,
 branch, Main Clone, worktree, prompt and proposed steps before confirming. A
 launch may fetch, clone and create a worktree. A failure reports completed and
 unfinished steps; den does not undo them.
+
+Every launch sheet shows **AGE** for its displayed plan. Enter reads the Job's
+required GitHub and, where applicable, Linear sources again, regardless of age.
+An incomplete read leaves the sheet open for retry or cancellation; a changed
+plan asks you to confirm again. Reopening a recorded Job also reads again.
+Launch-time head checks still run, and later service changes can race these reads.
 
 A Job never gets den's Linear keys: when a Linear Workflow is configured, the
 command runs `claude` under `env -u <VAR>` for each Workflow's `api_key_env`

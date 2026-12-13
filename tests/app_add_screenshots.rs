@@ -77,6 +77,9 @@ fn started(prompts: Result<Prompts, prompts::PromptsError>) -> Harness {
 }
 
 fn press(harness: &mut Harness, key: Key) {
+    // #104 confirmations re-read; these fixtures stay stable unless a reply is queued.
+    harness.github.repeat_last_answer();
+    harness.linear.repeat_last_answer();
     harness.settle(Event::Key(key));
 }
 

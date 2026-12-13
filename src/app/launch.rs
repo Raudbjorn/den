@@ -51,7 +51,7 @@
 //! reads the directories once; an edited prompt is checked against the same
 //! read.
 //!
-//! Land confirmation first reads a fresh survey round, including Linear membership
+//! Every Job confirmation first reads a fresh survey round, including required Linear membership
 //! and member states; cancellation or incomplete reads never launch a Job.
 //! `Enter` plans again from the current Decision. When a survey that landed
 //! while the sheet was open changed what decides the Job (its Next Step, and
@@ -81,6 +81,8 @@ use crate::{
     ports::{LinearIssueRead, LinearIssueRequest, LinearWriteKind, LinearWriteOutcome},
 };
 
+mod confirmation;
+
 /// The merge methods of a den without a usable config: none.
 static NO_MERGE_METHODS: crate::domain::MergeMethods = crate::domain::MergeMethods::new();
 
@@ -101,9 +103,11 @@ pub(super) struct Sheet {
     pub editing: bool,
     /// A one-off message, e.g. why `Enter` did nothing.
     pub notice: Option<String>,
-    /// The fresh survey round authorized by Enter on Land, never an earlier read.
-    pub land_check: Option<super::SurveyId>,
-    /// The PR head commit the user accepted after it moved.
+    /// The fresh survey round authorized by Enter, never an earlier read.
+    pub confirmation: Option<super::SurveyId>,
+    /// Age belongs to the displayed plan, even while newer reads are pending.
+    pub observed_at: Option<jiff::Timestamp>,
+    /// The base commit offered after the executor saw a moved Git ref.
     pub accepted_head: Option<String>,
     /// This Job's target: the Work Item's Repo or, for a fork, its Upstream.
     pub choice: TargetChoice,
@@ -305,7 +309,8 @@ impl App {
             prompt: PromptEditor::default(),
             editing: false,
             notice: None,
-            land_check: None,
+            confirmation: None,
+            observed_at: None,
             accepted_head: None,
             choice: fork_choice,
             fork_choice,
@@ -319,6 +324,7 @@ impl App {
             linear,
             workflows: None,
         };
+        sheet.observed_at = self.confirmation_observed_at(&sheet);
         let effects = self.inspect_for(&mut sheet, "opened");
         self.overlay = Some(OverlayState::Launch(Box::new(sheet)));
         effects
@@ -533,7 +539,7 @@ impl App {
         if key == Key::Interrupt {
             return vec![Effect::Quit];
         }
-        if sheet.land_check.is_some() {
+        if sheet.confirmation.is_some() {
             if key != Key::Esc {
                 self.overlay = Some(OverlayState::Launch(sheet));
             }
@@ -608,10 +614,9 @@ impl App {
                 | SheetState::LiveJob { .. }
                 | SheetState::JobUnknown { .. },
             ) => effects = self.switch_target(&mut sheet),
-            (Key::Enter, SheetState::Ready { plan, .. }) if plan.landing.is_some() => {
-                effects = self.check_land(&mut sheet);
+            (Key::Enter, SheetState::Ready { .. } | SheetState::ReopenReady { .. }) => {
+                effects = self.check_job(&mut sheet);
             }
-            (Key::Enter, SheetState::Ready { .. }) => effects = self.launch(&mut sheet),
             (Key::Char('o'), SheetState::LiveJob { check, view }) => {
                 let (check, view) = (check.clone(), view.clone());
                 let settings = self.reopen_settings(&check.job);
@@ -636,100 +641,8 @@ impl App {
                     effects = self.start_fresh(&mut sheet, check, &view);
                 }
             },
-            (Key::Enter, SheetState::ReopenReady { plan })
-                if plan.project_settings != self.reopen_settings(&plan.job) =>
-            {
-                let mut plan = plan.clone();
-                plan.project_settings = self.reopen_settings(&plan.job);
-                plan.command = handoff::command::display(&plan.window, &plan.window_command());
-                sheet.state = SheetState::ReopenReady { plan };
-                sheet.notice = Some(
-                    "Not reopened: project settings changed; check the command and press Enter again"
-                        .to_owned(),
-                );
-            }
-            (Key::Enter, SheetState::ReopenReady { plan }) => {
-                let plan = plan.clone();
-                effects = vec![
-                    Effect::log(
-                        LogLevel::Info,
-                        format!(
-                            "launch sheet {} reopening {} in {} (session {})",
-                            sheet.id.0,
-                            sheet.item,
-                            plan.job.worktree.display(),
-                            plan.job.session
-                        ),
-                    ),
-                    Effect::Reopen {
-                        id: sheet.id,
-                        plan: plan.clone(),
-                    },
-                ];
-                sheet.state = SheetState::Reopening { plan };
-            }
             _ => {}
         }
-        self.overlay = Some(OverlayState::Launch(sheet));
-        effects
-    }
-
-    /// Reuse the survey round; no reads begun before this confirmation authorize it.
-    fn check_land(&mut self, sheet: &mut Sheet) -> Vec<Effect> {
-        if self.running.is_some()
-            || self.linear_running.is_some()
-            || self.member_states_running.is_some()
-        {
-            sheet.notice = Some(
-                "A survey is still running; wait, then press Enter to check Land again".to_owned(),
-            );
-            return Vec::new();
-        }
-        let effects = self.refresh();
-        sheet.land_check = self.running;
-        effects
-    }
-
-    /// A Land confirmation waits for both fresh sources and any member reads.
-    pub(super) fn finish_land_check(&mut self) -> Vec<Effect> {
-        if self.running.is_some()
-            || self.linear_running.is_some()
-            || self.member_states_running.is_some()
-        {
-            return Vec::new();
-        }
-        let Some(OverlayState::Launch(sheet)) = &self.overlay else {
-            return Vec::new();
-        };
-        let Some(round) = sheet.land_check else {
-            return Vec::new();
-        };
-        let Some(OverlayState::Launch(mut sheet)) = self.overlay.take() else {
-            return Vec::new();
-        };
-        sheet.land_check = None;
-        let incomplete = self.decision_of(&sheet.item).is_some_and(|decision| {
-            std::iter::once(decision)
-                .chain(
-                    decision
-                        .landing
-                        .members
-                        .iter()
-                        .filter_map(|member| self.decision_of(&member.pr.id())),
-                )
-                .any(|decision| {
-                    decision
-                        .coverage
-                        .iter()
-                        .any(|entry| !entry.state.is_complete())
-                })
-        });
-        let effects = if self.next_survey != round.0 + 1 || self.failure.is_some() || incomplete {
-            sheet.notice = Some("Not launched: the fresh Land check could not read every required source; press Enter to retry or Esc to cancel".to_owned());
-            Vec::new()
-        } else {
-            self.launch(&mut sheet)
-        };
         self.overlay = Some(OverlayState::Launch(sheet));
         effects
     }
@@ -1208,10 +1121,14 @@ impl App {
             removed_env: &self.removed_env,
         })?;
         Ok(match &sheet.accepted_head {
-            // Merge never offers to accept a moved head (#72): it is pinned to
-            // the head den observed, so a head accepted for another kind on
-            // this sheet never applies to it.
-            Some(commit) if plan.next_step != NextStep::Merge => plan.on_commit(commit),
+            // PR heads now come from this confirmation's fresh survey. Only
+            // non-PR bases (read through Git by the executor) retain an override.
+            Some(commit)
+                if sheet.item.kind() != crate::domain::WorkItemKind::PullRequest
+                    && !matches!(plan.next_step, NextStep::Merge | NextStep::Land) =>
+            {
+                plan.on_commit(commit)
+            }
             _ => plan,
         })
     }
@@ -1224,6 +1141,7 @@ impl App {
         let Some(mut sheet) = self.current_sheet(id) else {
             return vec![stale(id, "inspection")];
         };
+        sheet.observed_at = self.confirmation_observed_at(&sheet);
         self.remember_checks(&sheet.item, &view.job_checks);
         sheet.workflows = Some(view.workflows.clone());
         let existing = live::most_telling(&view.job_checks, &sheet.item)
@@ -1457,6 +1375,9 @@ fn what_changed(
             return Some("the Landing Group changed".to_owned());
         }
         _ => {}
+    }
+    if shown.base != now.base {
+        return Some("the base or head commit changed".to_owned());
     }
     shown_default
         .is_some_and(|default| default != now.prompt)

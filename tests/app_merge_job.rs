@@ -71,6 +71,9 @@ fn started(config: Config) -> Harness {
 }
 
 fn press(harness: &mut Harness, key: Key) {
+    // #104 confirmations re-read; these fixtures stay stable unless a reply is queued.
+    harness.github.repeat_last_answer();
+    harness.linear.repeat_last_answer();
     harness.settle(den::app::Event::Key(key));
 }
 
@@ -283,8 +286,17 @@ fn a_head_accepted_for_another_kind_never_pins_a_merge() {
         .workspace
         .set_remote_head(CLONE, "origin", "feature-7", HEAD_7);
 
-    // A refresh is under way; its answer has #7 approved at a third head.
-    let survey = harness.key(Key::Char('r'));
+    // Address review: the head moved, and the user accepts it.
+    press(&mut harness, Key::Char('c'));
+    assert_eq!(sheet(&harness).next_step, "Address review");
+    harness
+        .workspace
+        .set_remote_head(CLONE, "origin", "feature-7", MOVED_HEAD);
+    press(&mut harness, Key::Enter);
+    assert_eq!(sheet(&harness).status, LaunchStatus::HeadMoved);
+
+    // #104: the next confirmation reads Merge at a third head, after the
+    // coding launch offered its moved head. An older in-flight read cannot authorize it.
     harness.answer(Ok(ObservationBuilder::new()
         .owner("octo")
         .repo("octo/app")
@@ -297,19 +309,6 @@ fn a_head_accepted_for_another_kind_never_pins_a_merge() {
         )
         .build()));
 
-    // Address review: the head moved, and the user accepts it.
-    press(&mut harness, Key::Char('c'));
-    assert_eq!(sheet(&harness).next_step, "Address review");
-    harness
-        .workspace
-        .set_remote_head(CLONE, "origin", "feature-7", MOVED_HEAD);
-    press(&mut harness, Key::Enter);
-    assert_eq!(sheet(&harness).status, LaunchStatus::HeadMoved);
-
-    // The refresh lands: #7 is Merge now, at the head den just observed.
-    for effect in &survey {
-        harness.perform(effect);
-    }
     harness
         .workspace
         .set_remote_head(CLONE, "origin", "feature-7", THIRD_HEAD);

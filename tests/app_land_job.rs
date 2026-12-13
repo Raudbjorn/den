@@ -208,6 +208,7 @@ fn field<'a>(sheet: &'a LaunchSheet, label: &str) -> Option<(&'a str, Option<&'a
         .map(|f| (f.value.as_str(), f.note.as_deref()))
 }
 
+// #104 uses the same fresh-Job refusal for Land and every other Job.
 fn messages(sheet: &LaunchSheet) -> String {
     sheet
         .messages
@@ -474,6 +475,8 @@ fn the_job_record_covers_every_member_and_c_on_a_member_names_the_land_job() {
     // worktree and session, in the approval-required mode again.
     press(&mut harness, Key::Char('o'));
     assert_eq!(sheet(&harness).status, LaunchStatus::ReopenReady);
+    // #104 also re-reads when reopening the recorded Land Job.
+    queue_round(&harness, members(), &ALL);
     press(&mut harness, Key::Enter);
     assert_eq!(sheet(&harness).status, LaunchStatus::Reopened);
     let windows = harness.launcher.windows();
@@ -575,7 +578,7 @@ fn rejected_fresh_survey_requests_do_not_authorize_land() {
         }
         assert!(launch_plans(&harness).is_empty());
         assert_eq!(sheet(&harness).status, LaunchStatus::Ready);
-        assert!(messages(sheet(&harness)).contains("fresh Land check could not read"));
+        assert!(messages(sheet(&harness)).contains("fresh Job check could not read"));
     }
 }
 
@@ -676,7 +679,7 @@ fn failed_confirmation_sources_keep_the_sheet_retryable_without_launching() {
         assert!(launch_plans(&harness).is_empty(), "{source}");
         assert_eq!(sheet(&harness).status, LaunchStatus::Ready, "{source}");
         assert!(
-            messages(sheet(&harness)).contains("fresh Land check could not read"),
+            messages(sheet(&harness)).contains("fresh Job check could not read"),
             "{source}"
         );
         queue_round(&harness, members(), &ALL);

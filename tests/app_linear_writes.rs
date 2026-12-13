@@ -191,6 +191,9 @@ fn merged_api_1() -> MemberStatesRead {
 /// surveys answered, and a Main Clone of each of acme's Repos at hand.
 fn started(workflow: LinearWorkflow) -> Harness {
     let mut harness = Harness::new(Ok(config(workflow)));
+    // #104 reads stable service fixtures before the separate pre-write reread.
+    harness.github.repeat_last_answer();
+    harness.linear.repeat_last_answer();
     queue_round(&harness);
     for (clone, url) in [
         (API_CLONE, "git@github.com:acme/api.git"),
